@@ -420,6 +420,15 @@ export const updateBatchStage = async (req: Request, res: Response) => {
       const preDry = Number(stageData.preDryWeightKg || batch.dehydration.preDryWeightKg);
       const postDry = Number(stageData.postDryWeightKg) || 0;
       const yieldPct = preDry > 0 ? parseFloat(((postDry / preDry) * 100).toFixed(2)) : 0;
+      const dehydrationDate = stageData.dehydrationDate || new Date().toISOString().slice(0, 10);
+      const startTime = stageData.startTime || batch.dehydration?.startTime || '';
+      const endTime = stageData.endTime || batch.dehydration?.endTime || '';
+      const parsedStartedAt = stageData.startedAt
+        ? new Date(stageData.startedAt)
+        : (startTime ? new Date(`${dehydrationDate}T${startTime}`) : batch.dehydration?.startedAt);
+      const parsedCompletedAt = stageData.completedAt
+        ? new Date(stageData.completedAt)
+        : (endTime ? new Date(`${dehydrationDate}T${endTime}`) : new Date());
 
       batch.dehydration = {
         ...batch.dehydration,
@@ -428,9 +437,14 @@ export const updateBatchStage = async (req: Request, res: Response) => {
         postDryWeightKg: postDry,
         yieldPercent: yieldPct,
         labourCost: Number(stageData.labourCost) || 0,
-        completedAt: new Date()
+        dehydrationDate,
+        startTime,
+        endTime,
+        startedAt: parsedStartedAt && !isNaN(new Date(parsedStartedAt).getTime()) ? parsedStartedAt : batch.dehydration?.startedAt,
+        completedAt: parsedCompletedAt && !isNaN(new Date(parsedCompletedAt).getTime()) ? parsedCompletedAt : new Date()
       };
       batch.totalFinishedKg = postDry;
+      batch.remainingKg = postDry;
       batch.powdering.preSievedWeightKg = postDry;
       if (moveToNextStage) batch.currentStage = 'powdering';
     } else if (stage === 'powdering' && stageData) {
@@ -512,6 +526,7 @@ export const updateBatchStage = async (req: Request, res: Response) => {
     }
 
     memoryStore.batches[index] = batch;
+    saveStore('batches');
 
     // Log activity
     memoryStore.activityLogs.unshift({
@@ -524,6 +539,7 @@ export const updateBatchStage = async (req: Request, res: Response) => {
       userName: req.body.userName || 'Factory Supervisor',
       timestamp: new Date()
     });
+    saveStore('activityLogs');
 
     return res.json(batch);
   } catch (error: any) {
@@ -1425,6 +1441,357 @@ export const combinePowderingBatches = async (req: Request, res: Response) => {
       newBatchCode,
       parentBatchCodes,
       message: `Successfully combined ${parentBatchCodes.length} batches into single batch ${newBatchCode}`
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+// ==========================================
+// RECIPES BOOK & MIXTURE BLEND COMBINING
+// ==========================================
+export const getRecipes = async (req: Request, res: Response) => {
+  try {
+    return res.json(memoryStore.recipes || []);
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const createRecipe = async (req: Request, res: Response) => {
+  try {
+    const { name, outputProductName, category, meshSize, description, ingredients } = req.body;
+    if (!name || !Array.isArray(ingredients) || ingredients.length < 2) {
+      return res.status(400).json({ error: 'Recipe name and at least 2 ingredients are required.' });
+    }
+
+    const cleanedIngredients = ingredients
+      .map((i: any) => ({
+        produce: String(i.produce || '').trim(),
+        percentage: Number(i.percentage) || 0
+      }))
+      .filter((i: any) => i.produce && i.percentage > 0);
+
+    if (cleanedIngredients.length < 2) {
+      return res.status(400).json({ error: 'Provide at least 2 valid ingredients with positive percentages.' });
+    }
+
+    const totalPct = cleanedIngredients.reduce((s: number, i: any) => s + i.percentage, 0);
+    if (Math.abs(totalPct - 100) > 0.1) {
+      return res.status(400).json({ error: `Ingredient proportions must total 100%. Currently: ${totalPct}%` });
+    }
+
+    if (!memoryStore.recipes) memoryStore.recipes = [];
+    const recipeCode = `RCP-${String(memoryStore.recipes.length + 1).padStart(3, '0')}`;
+
+    const newRecipe = {
+      _id: `rcp_mix_${Date.now()}`,
+      recipeCode,
+      name: name.trim(),
+      outputProductName: (outputProductName || `${name.trim()} Powder`).trim(),
+      category: category || 'Blend / Mixture',
+      meshSize: meshSize || '80 Mesh Standard',
+      description: description || '',
+      ingredients: cleanedIngredients,
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    memoryStore.recipes.unshift(newRecipe);
+    saveStore('recipes');
+    return res.status(201).json(newRecipe);
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const updateRecipe = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const recipe = (memoryStore.recipes || []).find(r => r._id === id || r.recipeCode === id);
+    if (!recipe) return res.status(404).json({ error: 'Recipe not found' });
+
+    const { name, outputProductName, category, meshSize, description, ingredients, isActive } = req.body;
+    if (ingredients !== undefined) {
+      if (!Array.isArray(ingredients) || ingredients.length < 2) {
+        return res.status(400).json({ error: 'At least 2 ingredients are required.' });
+      }
+      const cleaned = ingredients
+        .map((i: any) => ({ produce: String(i.produce || '').trim(), percentage: Number(i.percentage) || 0 }))
+        .filter((i: any) => i.produce && i.percentage > 0);
+      const totalPct = cleaned.reduce((s: number, i: any) => s + i.percentage, 0);
+      if (Math.abs(totalPct - 100) > 0.1) {
+        return res.status(400).json({ error: `Ingredient proportions must total 100%. Currently: ${totalPct}%` });
+      }
+      recipe.ingredients = cleaned;
+    }
+
+    if (name !== undefined) recipe.name = name.trim();
+    if (outputProductName !== undefined) recipe.outputProductName = outputProductName.trim();
+    if (category !== undefined) recipe.category = category;
+    if (meshSize !== undefined) recipe.meshSize = meshSize;
+    if (description !== undefined) recipe.description = description;
+    if (isActive !== undefined) recipe.isActive = Boolean(isActive);
+    recipe.updatedAt = new Date();
+
+    saveStore('recipes');
+    return res.json(recipe);
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const deleteRecipe = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const idx = (memoryStore.recipes || []).findIndex(r => r._id === id || r.recipeCode === id);
+    if (idx === -1) return res.status(404).json({ error: 'Recipe not found' });
+    const removed = memoryStore.recipes.splice(idx, 1)[0];
+    saveStore('recipes');
+    return res.json({ success: true, removed });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const combineMixtureBatches = async (req: Request, res: Response) => {
+  try {
+    const { recipeId, allocations, meshSize, userName, notes } = req.body;
+    const recipe = (memoryStore.recipes || []).find(r => r._id === recipeId || r.recipeCode === recipeId);
+    if (!recipe) {
+      return res.status(404).json({ error: 'Selected recipe formula not found in Recipes Book.' });
+    }
+
+    if (!Array.isArray(allocations) || allocations.length === 0) {
+      return res.status(400).json({ error: 'Please allocate batches and weights for each recipe ingredient.' });
+    }
+
+    const validAllocs = allocations
+      .map((a: any) => ({
+        produce: String(a.produce || '').trim(),
+        batchId: String(a.batchId || ''),
+        weightKg: Number(a.weightKg) || 0
+      }))
+      .filter(a => a.batchId && a.weightKg > 0);
+
+    if (validAllocs.length < recipe.ingredients.length) {
+      return res.status(400).json({ error: `All ${recipe.ingredients.length} ingredients of "${recipe.name}" must be allocated with positive weights.` });
+    }
+
+    // Validate each batch exists and has sufficient available mass
+    const batchRecords: { alloc: typeof validAllocs[0]; batch: any; availableKg: number }[] = [];
+    const aggregateAllocPerBatch: Record<string, number> = {};
+
+    for (const alloc of validAllocs) {
+      const batch = memoryStore.batches.find(b => b._id === alloc.batchId || b.batchCode === alloc.batchId);
+      if (!batch) {
+        return res.status(404).json({ error: `Batch ${alloc.batchId} not found.` });
+      }
+      if (batch.currentStage === 'completed' || batch.status === 'completed' || batch.dispatch?.dispatched || batch.isCombinedInto) {
+        return res.status(400).json({ error: `Batch ${batch.batchCode} is already completed or dispatched.` });
+      }
+      const availableKg = Number(
+        batch.remainingKg !== undefined && batch.remainingKg > 0
+          ? batch.remainingKg
+          : (batch.powdering?.preSievedWeightKg || batch.dehydration?.postDryWeightKg || batch.totalFinishedKg || 0)
+      );
+      aggregateAllocPerBatch[batch._id] = (aggregateAllocPerBatch[batch._id] || 0) + alloc.weightKg;
+      if (aggregateAllocPerBatch[batch._id] > availableKg + 0.05) {
+        return res.status(400).json({
+          error: `Batch ${batch.batchCode} (${batch.produce}) only has ${availableKg.toFixed(2)} kg available, cannot allocate ${aggregateAllocPerBatch[batch._id].toFixed(2)} kg.`
+        });
+      }
+      batchRecords.push({ alloc, batch, availableKg });
+    }
+
+    const totalMixKg = parseFloat(validAllocs.reduce((s, a) => s + a.weightKg, 0).toFixed(2));
+    if (totalMixKg <= 0) {
+      return res.status(400).json({ error: 'Total mixture weight must be greater than 0 kg.' });
+    }
+
+    // Validate each recipe ingredient is satisfied and compute actual % vs recipe target %
+    const mixtureIngredients: any[] = [];
+    for (const ing of recipe.ingredients) {
+      const ingKey = ing.produce.toLowerCase();
+      const matchingAllocs = batchRecords.filter(r => {
+        const bProd = (r.batch.produce || '').toLowerCase();
+        const aProd = r.alloc.produce.toLowerCase();
+        return aProd === ingKey || bProd === ingKey || bProd.includes(ingKey) || ingKey.includes(bProd);
+      });
+      const ingWeight = matchingAllocs.reduce((s, r) => s + r.alloc.weightKg, 0);
+      if (ingWeight <= 0) {
+        return res.status(400).json({ error: `Missing batch allocation for ingredient: ${ing.produce} (${ing.percentage}%).` });
+      }
+      const actualPct = parseFloat(((ingWeight / totalMixKg) * 100).toFixed(1));
+      if (Math.abs(actualPct - ing.percentage) > 3.5) {
+        return res.status(400).json({
+          error: `Proportion mismatch for ${ing.produce}: recipe requires ${ing.percentage}%, got ${actualPct}% (${ingWeight} kg / ${totalMixKg} kg). Keep within ±3.5%.`
+        });
+      }
+      matchingAllocs.forEach(r => {
+        mixtureIngredients.push({
+          produce: ing.produce,
+          targetPercent: ing.percentage,
+          actualPercent: parseFloat(((r.alloc.weightKg / totalMixKg) * 100).toFixed(1)),
+          weightKg: r.alloc.weightKg,
+          batchId: r.batch._id,
+          batchCode: r.batch.batchCode
+        });
+      });
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const mixSlug = recipe.name.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6) || 'MIX';
+    const existingMixCount = memoryStore.batches.filter(b => b.batchCode.includes(`-${mixSlug}-`)).length + 1;
+    const newBatchCode = `BC-${todayStr}-${mixSlug}-${String(existingMixCount).padStart(2, '0')}`;
+
+    const uniqueSourceBatches = Array.from(new Set(batchRecords.map(r => r.batch)));
+    const parentBatchCodes = uniqueSourceBatches.map(b => b.batchCode);
+    const parentBatchIds = uniqueSourceBatches.map(b => b._id);
+    const allRmIds = Array.from(new Set(uniqueSourceBatches.flatMap(b => b.rmIds || [])));
+    const farmerNames = Array.from(new Set(uniqueSourceBatches.map(b => b.farmerName).filter(Boolean)));
+    const week = getWeekNumber(new Date());
+
+    // Proportional cost calculation
+    let totalMixCost = 0;
+    uniqueSourceBatches.forEach(b => {
+      const avail = Number(b.remainingKg ?? b.powdering?.preSievedWeightKg ?? b.dehydration?.postDryWeightKg ?? b.totalFinishedKg ?? 0);
+      const used = aggregateAllocPerBatch[b._id] || 0;
+      const ratio = avail > 0 ? Math.min(1, used / avail) : 0;
+      totalMixCost += (Number(b.totalBatchCost) || 0) * ratio;
+    });
+
+    const formulaSummary = recipe.ingredients.map(i => `${i.produce} ${i.percentage}%`).join(' + ');
+
+    const mixtureBatch: any = {
+      _id: `btc_${Date.now()}`,
+      batchCode: newBatchCode,
+      produce: recipe.outputProductName || recipe.name,
+      farmerId: uniqueSourceBatches.length === 1 ? uniqueSourceBatches[0].farmerId : 'multi_farmer',
+      farmerName: farmerNames.length === 1 ? farmerNames[0] : `Blend (${farmerNames.join(', ') || 'Multi-Farm'})`,
+      receiptWeek: week.week,
+      receiptWeekYear: week.year,
+      receiptWeekLabel: week.label,
+      rmIds: allRmIds,
+      currentStage: 'powdering',
+      isCombined: true,
+      isMixture: true,
+      recipeId: recipe._id,
+      recipeName: recipe.name,
+      mixtureIngredients,
+      parentBatchCodes,
+      parentBatchIds,
+      sorting: {
+        rawWeightKg: totalMixKg,
+        sortedWeightKg: totalMixKg,
+        rejectionWeightKg: 0,
+        rejectionRatePercent: 0,
+        notes: `Formula ${recipe.name}: ${formulaSummary}`
+      },
+      dehydration: {
+        dryerId: 'Mixture Blend Pool',
+        shift: 'Day Shift',
+        tempC: 58,
+        fanSpeed: 'Standard',
+        preProcessSteps: [`Formula: ${formulaSummary}`],
+        preDryWeightKg: totalMixKg,
+        postDryWeightKg: totalMixKg,
+        yieldPercent: 100,
+        labourCost: 0,
+        utilityCost: 0
+      },
+      powdering: {
+        isPowdered: false,
+        claimedForPowdering: true,
+        preSievedWeightKg: totalMixKg,
+        powderedWeightKg: 0,
+        meshSize: meshSize || recipe.meshSize || '80 Mesh Standard',
+        lossWeightKg: 0,
+        sievingStartedAt: new Date(),
+        operator: userName || 'Shivam Singh (Milling Tech)',
+        notes: `Mixture ${recipe.name} (${formulaSummary}) from ${parentBatchCodes.join(', ')}. ${notes || ''}`.trim()
+      },
+      packing: {
+        outputId: '',
+        skuName: recipe.outputProductName || recipe.name,
+        packWeightGm: 100,
+        channel: 'B2C (Retail/D2C)',
+        totalPacksProduced: 0,
+        totalFinishedKg: 0,
+        packagingCost: 0,
+        lotNumber: `LOT-${newBatchCode.slice(-4)}`,
+        bestBefore: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)
+      },
+      dispatch: {
+        destination: '',
+        qualitySignOff: false,
+        status: 'pending_qc',
+        dispatchedPacks: 0
+      },
+      totalRawKg: totalMixKg,
+      totalFinishedKg: totalMixKg,
+      remainingKg: totalMixKg,
+      totalBatchCost: parseFloat(totalMixCost.toFixed(2)),
+      status: 'active',
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    // Deduct consumed weights from source batches
+    uniqueSourceBatches.forEach(b => {
+      const avail = Number(
+        b.remainingKg !== undefined && b.remainingKg > 0
+          ? b.remainingKg
+          : (b.powdering?.preSievedWeightKg || b.dehydration?.postDryWeightKg || b.totalFinishedKg || 0)
+      );
+      const used = aggregateAllocPerBatch[b._id] || 0;
+      const left = Math.max(0, parseFloat((avail - used).toFixed(2)));
+      b.remainingKg = left;
+      if (b.powdering) {
+        b.powdering.preSievedWeightKg = left;
+      }
+      if (b.dehydration) {
+        b.dehydration.postDryWeightKg = left;
+      }
+      b.totalFinishedKg = left;
+      if (left <= 0.05) {
+        b.status = 'completed';
+        b.currentStage = 'completed';
+        (b as any).isCombinedInto = newBatchCode;
+        (b as any).combinedAt = new Date();
+        if (b.powdering) {
+          b.powdering.notes = `Consumed into mixture ${newBatchCode} (${recipe.name}).`;
+        }
+      } else {
+        if (b.powdering) {
+          b.powdering.notes = `${used}kg allocated to mixture ${newBatchCode}; ${left}kg remaining in pool.`;
+        }
+      }
+    });
+
+    memoryStore.batches.unshift(mixtureBatch);
+    saveStore('batches');
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'mixture_combined',
+      title: `Mixture Created: ${newBatchCode} (${recipe.name})`,
+      description: `Combined ${formulaSummary} into ${newBatchCode} (${totalMixKg} kg) from ${parentBatchCodes.join(', ')}.`,
+      entityId: newBatchCode,
+      userName: userName || 'Production Staff',
+      timestamp: new Date()
+    });
+    saveStore('activityLogs');
+
+    return res.status(201).json({
+      success: true,
+      batch: mixtureBatch,
+      newBatchCode,
+      recipeName: recipe.name,
+      mixtureIngredients,
+      totalMixKg
     });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });

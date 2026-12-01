@@ -13,6 +13,7 @@ export const DB_COLLECTIONS: (keyof IMemoryStore)[] = [
   'farmActivities',
   'cropDiagnoses',
   'batches',
+  'recipes',
   'skus',
   'complianceTests',
   'contentItems',

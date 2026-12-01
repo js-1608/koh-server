@@ -116,6 +116,17 @@ export interface IStoreBatch {
   receiptWeekYear?: number;
   receiptWeekLabel?: string;
   isCombined?: boolean;
+  isMixture?: boolean;
+  recipeId?: string;
+  recipeName?: string;
+  mixtureIngredients?: Array<{
+    produce: string;
+    targetPercent: number;
+    actualPercent: number;
+    weightKg: number;
+    batchId: string;
+    batchCode: string;
+  }>;
   parentBatchCodes?: string[];
   parentBatchIds?: string[];
   isCombinedInto?: string;
@@ -142,6 +153,9 @@ export interface IStoreBatch {
     yieldPercent: number;
     labourCost: number;
     utilityCost?: number;
+    dehydrationDate?: string;
+    startTime?: string;
+    endTime?: string;
     startedAt?: Date;
     completedAt?: Date;
     operator?: string;
@@ -1072,6 +1086,25 @@ export interface IStoreCropDiagnosis {
   createdAt: Date;
 }
 
+export interface IStoreRecipeIngredient {
+  produce: string;
+  percentage: number;
+}
+
+export interface IStoreRecipe {
+  _id: string;
+  recipeCode: string;
+  name: string;
+  outputProductName: string;
+  category?: string;
+  meshSize?: string;
+  description?: string;
+  ingredients: IStoreRecipeIngredient[];
+  isActive: boolean;
+  createdAt: Date;
+  updatedAt?: Date;
+}
+
 export interface IMemoryStore {
   farmers: IStoreFarmer[];
   cropMasters: IStoreCropMaster[];
@@ -1083,6 +1116,7 @@ export interface IMemoryStore {
   farmActivities: IStoreFarmActivity[];
   cropDiagnoses: IStoreCropDiagnosis[];
   batches: IStoreBatch[];
+  recipes: IStoreRecipe[];
   skus: IStoreSKU[];
   complianceTests: IStoreCompliance[];
   contentItems: IStoreContent[];
@@ -1138,6 +1172,7 @@ export const ALL_SYSTEM_MODULES = [
   'procurement',
   'factory',
   'batches',
+  'recipes',
   'production',
   'planning',
   'npd',
@@ -1194,6 +1229,7 @@ export const memoryStore: IMemoryStore = {
     }
   ],
   batches: [],
+  recipes: [],
   skus: [],
   complianceTests: [],
   contentItems: [],

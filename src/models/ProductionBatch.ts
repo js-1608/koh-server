@@ -21,6 +21,9 @@ export interface IDehydrationStage {
   yieldPercent: number; // (postDry / preDry) * 100
   labourCost: number;
   utilityCost?: number;
+  dehydrationDate?: string;
+  startTime?: string;
+  endTime?: string;
   startedAt?: Date;
   completedAt?: Date;
   operator?: string;
@@ -101,6 +104,17 @@ export interface IProductionBatch extends Document {
   receiptWeekYear?: number;
   receiptWeekLabel?: string;
   isCombined?: boolean;
+  isMixture?: boolean;
+  recipeId?: string;
+  recipeName?: string;
+  mixtureIngredients?: Array<{
+    produce: string;
+    targetPercent: number;
+    actualPercent: number;
+    weightKg: number;
+    batchId: string;
+    batchCode: string;
+  }>;
   parentBatchCodes?: string[];
   parentBatchIds?: string[];
   isCombinedInto?: string;
@@ -131,6 +145,10 @@ const ProductionBatchSchema = new Schema<IProductionBatch>({
   receiptWeekYear: { type: Number },
   receiptWeekLabel: { type: String },
   isCombined: { type: Boolean, default: false },
+  isMixture: { type: Boolean, default: false },
+  recipeId: { type: String },
+  recipeName: { type: String },
+  mixtureIngredients: [{ type: Schema.Types.Mixed }],
   parentBatchCodes: [{ type: String }],
   parentBatchIds: [{ type: String }],
   isCombinedInto: { type: String },
@@ -161,6 +179,9 @@ const ProductionBatchSchema = new Schema<IProductionBatch>({
     yieldPercent: { type: Number, default: 0 },
     labourCost: { type: Number, default: 0 },
     utilityCost: { type: Number, default: 0 },
+    dehydrationDate: { type: String },
+    startTime: { type: String },
+    endTime: { type: String },
     startedAt: { type: Date },
     completedAt: { type: Date },
     operator: { type: String },

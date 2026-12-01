@@ -31,6 +31,11 @@ import {
   finalizePowderingBatches,
   combinePowderingBatches,
   validateCombineBatches,
+  combineMixtureBatches,
+  getRecipes,
+  createRecipe,
+  updateRecipe,
+  deleteRecipe,
   getPackages,
   createPackage,
   getProductTrace
@@ -270,6 +275,13 @@ router.patch('/production/powdering/:id', updatePowderingBatch);
 router.post('/production/powdering/finalize', finalizePowderingBatches);
 router.post('/production/powdering/validate-combine', validateCombineBatches);
 router.post('/production/powdering/combine', combinePowderingBatches);
+router.post('/production/powdering/combine-mixture', combineMixtureBatches);
+
+// Recipes Book (Mixture Proportions set by Admin)
+router.get('/production/recipes', getRecipes);
+router.post('/production/recipes', createRecipe);
+router.patch('/production/recipes/:id', updateRecipe);
+router.delete('/production/recipes/:id', deleteRecipe);
 
 // Packing Stage Multi-Batch Mixing & Output Management
 router.get('/production/packages', getPackages);
