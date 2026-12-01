@@ -258,6 +258,25 @@ export const updateCropMaster = async (req: Request, res: Response) => {
   }
 };
 
+export const deleteCropMaster = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const idx = (memoryStore.cropMasters || []).findIndex(c => c._id === id || c.cropName.toLowerCase() === id.toLowerCase());
+    if (idx === -1) return res.status(404).json({ error: 'Crop master not found' });
+    const removed = memoryStore.cropMasters.splice(idx, 1)[0];
+    if (memoryStore.cropProcessing) {
+      memoryStore.cropProcessing = memoryStore.cropProcessing.filter(
+        cp => cp.cropName.trim().toLowerCase() !== removed.cropName.trim().toLowerCase()
+      );
+      saveStore('cropProcessing');
+    }
+    saveStore('cropMasters');
+    return res.json({ success: true, removed });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
 export const getCropCycles = async (req: Request, res: Response) => {
   try {
     reconcileAllCropsAndFarmers();

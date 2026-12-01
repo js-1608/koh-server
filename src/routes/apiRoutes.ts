@@ -43,6 +43,7 @@ import {
   getCropMasters,
   createCropMaster,
   updateCropMaster,
+  deleteCropMaster,
   getCropCycles,
   createCropCycle,
   updateCropCycle,
@@ -307,6 +308,7 @@ router.delete('/procurement/farmers/:id', deleteFarmer);
 router.get('/procurement/crop-masters', getCropMasters);
 router.post('/procurement/crop-masters', createCropMaster);
 router.patch('/procurement/crop-masters/:id', updateCropMaster);
+router.delete('/procurement/crop-masters/:id', deleteCropMaster);
 
 router.get('/procurement/crop-cycles', getCropCycles);
 router.post('/procurement/crop-cycles', createCropCycle);

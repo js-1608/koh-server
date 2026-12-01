@@ -744,9 +744,16 @@ export const updateCropProcessing = async (req: Request, res: Response) => {
 export const deleteCropProcessing = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const idx = (memoryStore.cropProcessing || []).findIndex(c => c._id === id);
+    const idx = (memoryStore.cropProcessing || []).findIndex(c => c._id === id || c.cropName.toLowerCase() === id.toLowerCase());
     if (idx === -1) return res.status(404).json({ error: 'Crop guideline not found' });
     const removed = memoryStore.cropProcessing.splice(idx, 1)[0];
+    // Keep CropMaster in sync
+    if (memoryStore.cropMasters) {
+      memoryStore.cropMasters = memoryStore.cropMasters.filter(
+        m => m.cropName.trim().toLowerCase() !== removed.cropName.trim().toLowerCase()
+      );
+      saveStore('cropMasters');
+    }
     saveStore('cropProcessing');
     return res.json({ success: true, removed });
   } catch (error: any) {
