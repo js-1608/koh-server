@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { memoryStore, saveStore } from '../services/storeService';
 import { RawMaterialReceipt } from '../models/RawMaterialReceipt';
 import { ProductionBatch } from '../models/ProductionBatch';
+import { reconcileAllCropsAndFarmers, syncGuidelineToMaster } from '../services/cropSyncService';
 
 export const getProductionStats = async (req: Request, res: Response) => {
   try {
@@ -49,7 +50,7 @@ export const getReceipts = async (req: Request, res: Response) => {
 
 export const createReceipt = async (req: Request, res: Response) => {
   try {
-    const { farmerId, produce, initialWeightKg, farmLocation, modeOfTransport, transportCost, ratePerKg, vehicleNumber, notes } = req.body;
+    const { farmerId, produce, initialWeightKg, farmLocation, modeOfTransport, transportCost, ratePerKg, vehicleNumber, notes, cycleId, sourceType, partnerId } = req.body;
 
     const farmer = memoryStore.farmers.find(f => f._id === farmerId || f.name.toLowerCase() === (req.body.farmerName || '').toLowerCase());
     const farmerName = farmer ? farmer.name : (req.body.farmerName || 'Unknown Farmer');
@@ -71,7 +72,7 @@ export const createReceipt = async (req: Request, res: Response) => {
     const newReceipt = {
       _id: `rcp_${Date.now()}`,
       rmId,
-      farmerId: farmer ? farmer._id : 'frm_custom',
+      farmerId: farmer ? farmer._id : (farmerId || 'frm_custom'),
       farmerCode,
       farmerName,
       farmerPhone,
@@ -88,6 +89,9 @@ export const createReceipt = async (req: Request, res: Response) => {
       landedCostPerKg,
       paymentStatus: 'unpaid' as const,
       status: 'received' as const,
+      cycleId: cycleId || undefined,
+      sourceType: sourceType || 'farmer',
+      partnerId: partnerId || undefined,
       notes: notes || '',
       gatePassNo: `GP-${todayStr}-${String(countToday).padStart(3, '0')}`,
       weighbridgeSlipNo: `WB-${String(Math.floor(1000 + Math.random() * 9000))}`
@@ -95,18 +99,35 @@ export const createReceipt = async (req: Request, res: Response) => {
 
     memoryStore.receipts.unshift(newReceipt);
 
+    // Sync delivery back to Procurement Crop Cycle if linked
+    if (cycleId && memoryStore.cropCycles) {
+      const cycle = memoryStore.cropCycles.find(c => c._id === cycleId || c.cycleCode === cycleId);
+      if (cycle) {
+        cycle.linkedReceiptIds = Array.from(new Set([...(cycle.linkedReceiptIds || []), rmId]));
+        cycle.deliveredToFactoryKg = (Number(cycle.deliveredToFactoryKg) || 0) + weight;
+        cycle.actualYieldKg = Math.max(Number(cycle.actualYieldKg) || 0, cycle.deliveredToFactoryKg);
+        if (!cycle.actualHarvestDate) cycle.actualHarvestDate = new Date();
+        if (cycle.status === 'planned' || cycle.status === 'growing') {
+          cycle.status = 'harvested';
+        }
+        saveStore('cropCycles');
+      }
+    }
+
     // Add activity log
     memoryStore.activityLogs.unshift({
       _id: `log_${Date.now()}`,
       module: 'Procurement',
       action: 'create',
       title: 'Raw Material Delivery Logged',
-      description: `Logged ${weight} kg ${produce} from ${farmerName} (${rmId})`,
+      description: `Logged ${weight} kg ${produce} from ${farmerName} (${rmId})${cycleId ? ` · Synced to Crop Cycle` : ''}`,
       entityId: rmId,
       userName: req.body.userName || 'Shivam Singh',
       timestamp: new Date()
     });
 
+    saveStore('receipts');
+    saveStore('activityLogs');
     return res.status(201).json(newReceipt);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -143,6 +164,7 @@ export const updateReceipt = async (req: Request, res: Response) => {
     if (notes !== undefined) receipt.notes = notes;
 
     memoryStore.receipts[index] = receipt;
+    saveStore('receipts');
     return res.json(receipt);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -644,10 +666,11 @@ export const updateEquipment = async (req: Request, res: Response) => {
 };
 
 // ==========================================
-// CROP PROCESSING ENDPOINTS
+// CROP PROCESSING ENDPOINTS (Synced with Procurement)
 // ==========================================
 export const getCropProcessing = async (req: Request, res: Response) => {
   try {
+    reconcileAllCropsAndFarmers();
     return res.json(memoryStore.cropProcessing || []);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -656,9 +679,17 @@ export const getCropProcessing = async (req: Request, res: Response) => {
 
 export const createCropProcessing = async (req: Request, res: Response) => {
   try {
+    const assignedIds = Array.isArray(req.body.assignedFarmerIds) ? req.body.assignedFarmerIds : [];
     const newCropProc = {
       _id: `cp_${Date.now()}`,
-      cropName: req.body.cropName || 'Custom Produce',
+      cropName: (req.body.cropName || 'Custom Produce').trim(),
+      category: req.body.category || 'Vegetable',
+      daysToHarvest: Number(req.body.daysToHarvest) || 90,
+      freshYieldPerAcreKg: Number(req.body.freshYieldPerAcreKg) || 4000,
+      startMonth: req.body.startMonth || '',
+      endMonth: req.body.endMonth || '',
+      assignedFarmerIds: assignedIds,
+      assignedFarmerNames: [] as string[],
       washTimeMin: Number(req.body.washTimeMin) || 10,
       sliceThicknessMm: req.body.sliceThicknessMm || '3mm Slice',
       blanchingTempC: Number(req.body.blanchingTempC) || 80,
@@ -671,7 +702,11 @@ export const createCropProcessing = async (req: Request, res: Response) => {
       notes: req.body.notes || ''
     };
     if (!memoryStore.cropProcessing) memoryStore.cropProcessing = [];
+    syncGuidelineToMaster(newCropProc, assignedIds);
     memoryStore.cropProcessing.unshift(newCropProc);
+    saveStore('cropProcessing');
+    saveStore('cropMasters');
+    saveStore('farmers');
     return res.status(201).json(newCropProc);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -684,8 +719,36 @@ export const updateCropProcessing = async (req: Request, res: Response) => {
     const cp = (memoryStore.cropProcessing || []).find(c => c._id === id || c.cropName.toLowerCase() === id.toLowerCase());
     if (!cp) return res.status(404).json({ error: 'Crop processing parameters not found' });
 
-    Object.assign(cp, req.body);
+    const { assignedFarmerIds, ...rest } = req.body;
+    Object.assign(cp, rest);
+    if (rest.washTimeMin !== undefined) cp.washTimeMin = Number(rest.washTimeMin);
+    if (rest.blanchingTempC !== undefined) cp.blanchingTempC = Number(rest.blanchingTempC);
+    if (rest.dehydrationTempC !== undefined) cp.dehydrationTempC = Number(rest.dehydrationTempC);
+    if (rest.dehydrationDurationHours !== undefined) cp.dehydrationDurationHours = Number(rest.dehydrationDurationHours);
+    if (rest.targetMoisturePercent !== undefined) cp.targetMoisturePercent = Number(rest.targetMoisturePercent);
+    if (rest.yieldPercent !== undefined) cp.yieldPercent = Number(rest.yieldPercent);
+    if (rest.laborHoursPerTon !== undefined) cp.laborHoursPerTon = Number(rest.laborHoursPerTon);
+    if (rest.daysToHarvest !== undefined) cp.daysToHarvest = Number(rest.daysToHarvest);
+    if (rest.freshYieldPerAcreKg !== undefined) cp.freshYieldPerAcreKg = Number(rest.freshYieldPerAcreKg);
+
+    syncGuidelineToMaster(cp, Array.isArray(assignedFarmerIds) ? assignedFarmerIds : undefined);
+    saveStore('cropProcessing');
+    saveStore('cropMasters');
+    saveStore('farmers');
     return res.json(cp);
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const deleteCropProcessing = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const idx = (memoryStore.cropProcessing || []).findIndex(c => c._id === id);
+    if (idx === -1) return res.status(404).json({ error: 'Crop guideline not found' });
+    const removed = memoryStore.cropProcessing.splice(idx, 1)[0];
+    saveStore('cropProcessing');
+    return res.json({ success: true, removed });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }

@@ -18,6 +18,7 @@ import {
   getCropProcessing,
   createCropProcessing,
   updateCropProcessing,
+  deleteCropProcessing,
   getShiftSchedules,
   createShiftSchedule,
   updateShiftSchedule,
@@ -45,6 +46,7 @@ import {
   getCropCycles,
   createCropCycle,
   updateCropCycle,
+  deleteCropCycle,
   addCyclePurchase,
   getFarmPartners,
   createFarmPartner,
@@ -284,6 +286,7 @@ router.patch('/production/equipment/:id', updateEquipment);
 router.get('/production/crop-processing', getCropProcessing);
 router.post('/production/crop-processing', createCropProcessing);
 router.patch('/production/crop-processing/:id', updateCropProcessing);
+router.delete('/production/crop-processing/:id', deleteCropProcessing);
 
 // Shift Schedule Sub-Module
 router.get('/production/shift-schedules', getShiftSchedules);
@@ -308,6 +311,7 @@ router.patch('/procurement/crop-masters/:id', updateCropMaster);
 router.get('/procurement/crop-cycles', getCropCycles);
 router.post('/procurement/crop-cycles', createCropCycle);
 router.patch('/procurement/crop-cycles/:id', updateCropCycle);
+router.delete('/procurement/crop-cycles/:id', deleteCropCycle);
 router.post('/procurement/crop-cycles/:id/purchase', addCyclePurchase);
 
 router.get('/procurement/partners', getFarmPartners);

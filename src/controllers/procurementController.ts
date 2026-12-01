@@ -1,5 +1,10 @@
 import { Request, Response } from 'express';
 import { memoryStore, saveStore } from '../services/storeService';
+import {
+  reconcileAllCropsAndFarmers,
+  syncMasterToGuideline,
+  enrichCropCycleWithFactory
+} from '../services/cropSyncService';
 
 export const getFarmers = async (req: Request, res: Response) => {
   try {
@@ -63,7 +68,8 @@ export const createFarmer = async (req: Request, res: Response) => {
 
     if (!memoryStore.farmers) memoryStore.farmers = [];
     memoryStore.farmers.unshift(newFarmer);
-    saveStore();
+    reconcileAllCropsAndFarmers();
+    saveStore('farmers');
     return res.status(201).json(newFarmer);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -107,7 +113,8 @@ export const updateFarmer = async (req: Request, res: Response) => {
     if (notes !== undefined) farmer.notes = notes;
     farmer.updatedAt = new Date();
 
-    saveStore();
+    reconcileAllCropsAndFarmers();
+    saveStore('farmers');
     return res.json(farmer);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -131,6 +138,7 @@ export const deleteFarmer = async (req: Request, res: Response) => {
 
 export const getCropMasters = async (req: Request, res: Response) => {
   try {
+    reconcileAllCropsAndFarmers();
     return res.json(memoryStore.cropMasters);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -145,6 +153,13 @@ export const createCropMaster = async (req: Request, res: Response) => {
       daysToHarvest,
       freshYieldPerAcreKg,
       dehydrationYieldPercent,
+      startMonth,
+      endMonth,
+      assignedFarmerIds,
+      dehydrationTempC,
+      dehydrationDurationHours,
+      targetMoisturePercent,
+      millingMeshSize,
       costPerAcreBreakdown,
       marketRatePerKg
     } = req.body;
@@ -155,6 +170,7 @@ export const createCropMaster = async (req: Request, res: Response) => {
 
     const breakdown = costPerAcreBreakdown || { seeds: 4000, inputs: 5000, labour: 7000, transport: 2500 };
     const totalCost = Number(breakdown.seeds || 0) + Number(breakdown.inputs || 0) + Number(breakdown.labour || 0) + Number(breakdown.transport || 0);
+    const explicitFarmerIds = Array.isArray(assignedFarmerIds) ? assignedFarmerIds : [];
 
     const newCrop = {
       _id: `crp_${Date.now()}`,
@@ -163,13 +179,24 @@ export const createCropMaster = async (req: Request, res: Response) => {
       daysToHarvest: Number(daysToHarvest) || 90,
       freshYieldPerAcreKg: Number(freshYieldPerAcreKg) || 4000,
       dehydrationYieldPercent: Number(dehydrationYieldPercent) || 8.0,
+      startMonth: startMonth || '',
+      endMonth: endMonth || '',
+      assignedFarmerIds: explicitFarmerIds,
+      assignedFarmerNames: [] as string[],
+      dehydrationTempC: dehydrationTempC !== undefined ? Number(dehydrationTempC) : undefined,
+      dehydrationDurationHours: dehydrationDurationHours !== undefined ? Number(dehydrationDurationHours) : undefined,
+      targetMoisturePercent: targetMoisturePercent !== undefined ? Number(targetMoisturePercent) : undefined,
+      millingMeshSize: millingMeshSize || undefined,
       costPerAcreBreakdown: breakdown,
       totalEstimatedCostPerAcre: totalCost || 18500,
       marketRatePerKg: Number(marketRatePerKg) || 30
     };
 
+    syncMasterToGuideline(newCrop, explicitFarmerIds);
     memoryStore.cropMasters.push(newCrop);
-    saveStore();
+    saveStore('cropMasters');
+    saveStore('cropProcessing');
+    saveStore('farmers');
     return res.status(201).json(newCrop);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -190,15 +217,28 @@ export const updateCropMaster = async (req: Request, res: Response) => {
       daysToHarvest,
       freshYieldPerAcreKg,
       dehydrationYieldPercent,
+      startMonth,
+      endMonth,
+      assignedFarmerIds,
+      dehydrationTempC,
+      dehydrationDurationHours,
+      targetMoisturePercent,
+      millingMeshSize,
       costPerAcreBreakdown,
       marketRatePerKg
     } = req.body;
 
-    if (cropName) crop.cropName = cropName;
+    if (cropName) crop.cropName = cropName.trim();
     if (category) crop.category = category;
     if (daysToHarvest !== undefined) crop.daysToHarvest = Number(daysToHarvest);
     if (freshYieldPerAcreKg !== undefined) crop.freshYieldPerAcreKg = Number(freshYieldPerAcreKg);
     if (dehydrationYieldPercent !== undefined) crop.dehydrationYieldPercent = Number(dehydrationYieldPercent);
+    if (startMonth !== undefined) crop.startMonth = startMonth;
+    if (endMonth !== undefined) crop.endMonth = endMonth;
+    if (dehydrationTempC !== undefined) crop.dehydrationTempC = Number(dehydrationTempC);
+    if (dehydrationDurationHours !== undefined) crop.dehydrationDurationHours = Number(dehydrationDurationHours);
+    if (targetMoisturePercent !== undefined) crop.targetMoisturePercent = Number(targetMoisturePercent);
+    if (millingMeshSize !== undefined) crop.millingMeshSize = millingMeshSize;
     if (costPerAcreBreakdown) {
       crop.costPerAcreBreakdown = costPerAcreBreakdown;
       crop.totalEstimatedCostPerAcre = Number(costPerAcreBreakdown.seeds || 0) +
@@ -208,7 +248,10 @@ export const updateCropMaster = async (req: Request, res: Response) => {
     }
     if (marketRatePerKg !== undefined) crop.marketRatePerKg = Number(marketRatePerKg);
 
-    saveStore();
+    syncMasterToGuideline(crop, Array.isArray(assignedFarmerIds) ? assignedFarmerIds : undefined);
+    saveStore('cropMasters');
+    saveStore('cropProcessing');
+    saveStore('farmers');
     return res.json(crop);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -217,7 +260,9 @@ export const updateCropMaster = async (req: Request, res: Response) => {
 
 export const getCropCycles = async (req: Request, res: Response) => {
   try {
-    return res.json(memoryStore.cropCycles);
+    reconcileAllCropsAndFarmers();
+    const enriched = (memoryStore.cropCycles || []).map(enrichCropCycleWithFactory);
+    return res.json(enriched);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
@@ -225,40 +270,75 @@ export const getCropCycles = async (req: Request, res: Response) => {
 
 export const createCropCycle = async (req: Request, res: Response) => {
   try {
-    const { farmerId, cropId, plotAcres, sowingDate, notes } = req.body;
+    const {
+      farmerId,
+      cropId,
+      plotId,
+      plotAcres,
+      sowingDate,
+      season,
+      status,
+      stages,
+      cycleCosts,
+      notes
+    } = req.body;
 
     const farmer = memoryStore.farmers.find(f => f._id === farmerId || f.farmerCode === farmerId);
-    const crop = memoryStore.cropMasters.find(c => c._id === cropId || c.cropName === cropId);
+    const crop = memoryStore.cropMasters.find(c => c._id === cropId || c.cropName.toLowerCase() === String(cropId || '').toLowerCase()) ||
+      memoryStore.cropMasters.find(c => c.cropName.toLowerCase() === String(req.body.cropName || '').toLowerCase());
+    const guideline = (memoryStore.cropProcessing || []).find(c =>
+      c.cropName.toLowerCase() === String(crop?.cropName || req.body.cropName || '').toLowerCase()
+    );
 
     const sowing = new Date(sowingDate || Date.now());
-    const days = crop ? crop.daysToHarvest : 90;
+    const days = crop ? crop.daysToHarvest : (guideline?.daysToHarvest || 90);
     const expectedHarvest = new Date(sowing.getTime() + days * 24 * 60 * 60 * 1000);
     const acres = Number(plotAcres) || 1;
-    const estYield = crop ? crop.freshYieldPerAcreKg * acres : 4000 * acres;
+    const estYield = crop ? crop.freshYieldPerAcreKg * acres : (guideline?.freshYieldPerAcreKg || 4000) * acres;
 
     const cycleCode = `CYC-${new Date().getFullYear()}-${String(memoryStore.cropCycles.length + 1).padStart(3, '0')}`;
+
+    const parsedCosts = cycleCosts ? {
+      seeds: cycleCosts.seeds ? Number(cycleCosts.seeds) : null,
+      inputs: cycleCosts.inputs ? Number(cycleCosts.inputs) : null,
+      labour: cycleCosts.labour ? Number(cycleCosts.labour) : null,
+      mechanical: cycleCosts.mechanical ? Number(cycleCosts.mechanical) : null,
+      other: cycleCosts.other ? Number(cycleCosts.other) : null
+    } : undefined;
+
+    const manualCostSum = parsedCosts
+      ? (parsedCosts.seeds || 0) + (parsedCosts.inputs || 0) + (parsedCosts.labour || 0) + (parsedCosts.mechanical || 0) + (parsedCosts.other || 0)
+      : 0;
 
     const newCycle = {
       _id: `cyc_${Date.now()}`,
       cycleCode,
       farmerId: farmer ? farmer._id : farmerId,
-      farmerName: farmer ? farmer.name : 'Farmer Partner',
+      farmerName: farmer ? farmer.name : (req.body.farmerName || 'Farmer Partner'),
       cropId: crop ? crop._id : cropId,
-      cropName: crop ? crop.cropName : 'Custom Produce',
+      cropName: crop ? crop.cropName : (req.body.cropName || guideline?.cropName || 'Custom Produce'),
+      plotId: plotId || '',
       plotAcres: acres,
       sowingDate: sowing,
       expectedHarvestDate: expectedHarvest,
       estimatedYieldKg: estYield,
       actualYieldKg: 0,
-      status: 'growing' as const,
+      deliveredToFactoryKg: 0,
+      linkedReceiptIds: [],
+      season: season || 'Kharif',
+      startMonth: crop?.startMonth || guideline?.startMonth || '',
+      endMonth: crop?.endMonth || guideline?.endMonth || '',
+      stages: stages || {},
+      cycleCosts: parsedCosts,
+      status: (status || 'growing') as 'planned' | 'growing' | 'harvested' | 'delayed',
       farmPurchases: [],
-      totalCultivationCost: crop ? crop.totalEstimatedCostPerAcre * acres : 20000 * acres,
+      totalCultivationCost: manualCostSum > 0 ? manualCostSum : (crop ? crop.totalEstimatedCostPerAcre * acres : 20000 * acres),
       notes: notes || ''
     };
 
     memoryStore.cropCycles.unshift(newCycle);
-    saveStore();
-    return res.status(201).json(newCycle);
+    saveStore('cropCycles');
+    return res.status(201).json(enrichCropCycleWithFactory(newCycle));
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
@@ -267,20 +347,91 @@ export const createCropCycle = async (req: Request, res: Response) => {
 export const updateCropCycle = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { status, actualHarvestDate, actualYieldKg, notes } = req.body;
+    const {
+      farmerId,
+      farmerName,
+      cropId,
+      cropName,
+      plotId,
+      plotAcres,
+      sowingDate,
+      season,
+      status,
+      actualHarvestDate,
+      actualYieldKg,
+      stages,
+      cycleCosts,
+      notes
+    } = req.body;
 
     const cycle = memoryStore.cropCycles.find(c => c._id === id || c.cycleCode === id);
     if (!cycle) {
       return res.status(404).json({ error: 'Crop cycle not found' });
     }
 
+    if (farmerId !== undefined) {
+      cycle.farmerId = farmerId;
+      const farmer = memoryStore.farmers.find(f => f._id === farmerId);
+      if (farmer) cycle.farmerName = farmer.name;
+    }
+    if (farmerName !== undefined && farmerName) cycle.farmerName = farmerName;
+
+    if (cropId !== undefined) {
+      cycle.cropId = cropId;
+      const crop = memoryStore.cropMasters.find(c => c._id === cropId);
+      if (crop) {
+        cycle.cropName = crop.cropName;
+        cycle.startMonth = crop.startMonth || cycle.startMonth;
+        cycle.endMonth = crop.endMonth || cycle.endMonth;
+      }
+    }
+    if (cropName !== undefined && cropName) cycle.cropName = cropName;
+    if (plotId !== undefined) cycle.plotId = plotId;
+    if (plotAcres !== undefined) {
+      cycle.plotAcres = Number(plotAcres) || 1;
+      const crop = memoryStore.cropMasters.find(c => c._id === cycle.cropId || c.cropName === cycle.cropName);
+      if (crop) cycle.estimatedYieldKg = crop.freshYieldPerAcreKg * cycle.plotAcres;
+    }
+    if (sowingDate !== undefined && sowingDate) {
+      cycle.sowingDate = new Date(sowingDate);
+      const crop = memoryStore.cropMasters.find(c => c._id === cycle.cropId || c.cropName === cycle.cropName);
+      const days = crop ? crop.daysToHarvest : 90;
+      cycle.expectedHarvestDate = new Date(cycle.sowingDate.getTime() + days * 24 * 60 * 60 * 1000);
+    }
+    if (season !== undefined) cycle.season = season;
+    if (stages !== undefined) cycle.stages = stages;
+    if (cycleCosts !== undefined) {
+      const parsedCosts = {
+        seeds: cycleCosts.seeds ? Number(cycleCosts.seeds) : null,
+        inputs: cycleCosts.inputs ? Number(cycleCosts.inputs) : null,
+        labour: cycleCosts.labour ? Number(cycleCosts.labour) : null,
+        mechanical: cycleCosts.mechanical ? Number(cycleCosts.mechanical) : null,
+        other: cycleCosts.other ? Number(cycleCosts.other) : null
+      };
+      cycle.cycleCosts = parsedCosts;
+      const sum = (parsedCosts.seeds || 0) + (parsedCosts.inputs || 0) + (parsedCosts.labour || 0) + (parsedCosts.mechanical || 0) + (parsedCosts.other || 0);
+      if (sum > 0) cycle.totalCultivationCost = sum;
+    }
     if (status) cycle.status = status;
     if (actualHarvestDate) cycle.actualHarvestDate = new Date(actualHarvestDate);
     if (actualYieldKg !== undefined) cycle.actualYieldKg = Number(actualYieldKg);
     if (notes !== undefined) cycle.notes = notes;
 
-    saveStore();
-    return res.json(cycle);
+    saveStore('cropCycles');
+    return res.json(enrichCropCycleWithFactory(cycle));
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const deleteCropCycle = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const idx = (memoryStore.cropCycles || []).findIndex(c => c._id === id || c.cycleCode === id);
+    if (idx === -1) return res.status(404).json({ error: 'Crop cycle not found' });
+    const removed = memoryStore.cropCycles.splice(idx, 1)[0];
+    saveStore('cropCycles');
+    return res.json({ success: true, removed });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }

@@ -14,12 +14,26 @@ export interface ICropCycle extends Document {
   farmerName: string;
   cropId: string;
   cropName: string;
+  plotId?: string;
   plotAcres: number;
   sowingDate: Date;
   expectedHarvestDate: Date;
   actualHarvestDate?: Date;
   estimatedYieldKg: number;
   actualYieldKg?: number;
+  deliveredToFactoryKg?: number;
+  linkedReceiptIds?: string[];
+  season?: string;
+  startMonth?: string;
+  endMonth?: string;
+  stages?: Record<string, any>;
+  cycleCosts?: {
+    seeds?: number;
+    inputs?: number;
+    labour?: number;
+    mechanical?: number;
+    other?: number;
+  };
   status: 'planned' | 'growing' | 'harvested' | 'delayed';
   farmPurchases: IFarmPurchase[];
   totalCultivationCost: number;
@@ -33,12 +47,20 @@ const CropCycleSchema = new Schema<ICropCycle>({
   farmerName: { type: String, required: true },
   cropId: { type: String, required: true },
   cropName: { type: String, required: true },
+  plotId: { type: String },
   plotAcres: { type: Number, required: true, default: 1 },
   sowingDate: { type: Date, required: true },
   expectedHarvestDate: { type: Date, required: true },
   actualHarvestDate: { type: Date },
   estimatedYieldKg: { type: Number, required: true },
   actualYieldKg: { type: Number, default: 0 },
+  deliveredToFactoryKg: { type: Number, default: 0 },
+  linkedReceiptIds: [{ type: String }],
+  season: { type: String },
+  startMonth: { type: String },
+  endMonth: { type: String },
+  stages: { type: Schema.Types.Mixed },
+  cycleCosts: { type: Schema.Types.Mixed },
   status: { type: String, enum: ['planned', 'growing', 'harvested', 'delayed'], default: 'growing' },
   farmPurchases: [{
     item: String,

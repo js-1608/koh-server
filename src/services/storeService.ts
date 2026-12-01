@@ -31,6 +31,14 @@ export interface IStoreCropMaster {
   daysToHarvest: number;
   freshYieldPerAcreKg: number;
   dehydrationYieldPercent: number;
+  startMonth?: string;
+  endMonth?: string;
+  assignedFarmerIds?: string[];
+  assignedFarmerNames?: string[];
+  dehydrationTempC?: number;
+  dehydrationDurationHours?: number;
+  targetMoisturePercent?: number;
+  millingMeshSize?: string;
   costPerAcreBreakdown: { seeds: number; inputs: number; labour: number; transport: number };
   totalEstimatedCostPerAcre: number;
   marketRatePerKg: number;
@@ -43,12 +51,26 @@ export interface IStoreCropCycle {
   farmerName: string;
   cropId: string;
   cropName: string;
+  plotId?: string;
   plotAcres: number;
   sowingDate: Date;
   expectedHarvestDate: Date;
   actualHarvestDate?: Date;
   estimatedYieldKg: number;
   actualYieldKg?: number;
+  deliveredToFactoryKg?: number;
+  linkedReceiptIds?: string[];
+  season?: string;
+  startMonth?: string;
+  endMonth?: string;
+  stages?: Record<string, any>;
+  cycleCosts?: {
+    seeds?: number | null;
+    inputs?: number | null;
+    labour?: number | null;
+    mechanical?: number | null;
+    other?: number | null;
+  };
   status: 'planned' | 'growing' | 'harvested' | 'delayed';
   farmPurchases: { item: string; category: string; amount: number; date: Date }[];
   totalCultivationCost: number;
@@ -60,11 +82,14 @@ export interface IStoreReceipt {
   rmId: string;
   farmerId: string;
   farmerName: string;
+  farmerCode?: string;
+  farmerPhone?: string;
   produce: string;
   initialWeightKg: number;
   receiptDate: Date;
   farmLocation: string;
   modeOfTransport: string;
+  vehicleNumber?: string;
   transportCost: number;
   ratePerKg: number;
   totalProduceCost: number;
@@ -73,6 +98,11 @@ export interface IStoreReceipt {
   paymentStatus: 'unpaid' | 'partial' | 'paid';
   status: 'received' | 'sorted' | 'in_batch' | 'dispatched';
   batchCode?: string;
+  cycleId?: string;
+  sourceType?: 'farmer' | 'partner';
+  partnerId?: string;
+  gatePassNo?: string;
+  weighbridgeSlipNo?: string;
   notes?: string;
 }
 
@@ -711,6 +741,13 @@ export interface IStoreEquipment {
 export interface IStoreCropProcessing {
   _id: string;
   cropName: string;
+  category?: 'Vegetable' | 'Fruit' | 'Herb' | 'Leafy' | 'Root';
+  daysToHarvest?: number;
+  freshYieldPerAcreKg?: number;
+  startMonth?: string;
+  endMonth?: string;
+  assignedFarmerIds?: string[];
+  assignedFarmerNames?: string[];
   washTimeMin: number;
   sliceThicknessMm: string;
   blanchingTempC: number;
