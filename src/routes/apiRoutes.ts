@@ -9,6 +9,8 @@ import {
   updateReceipt,
   getBatches,
   createBatch,
+  updateBatch,
+  deleteBatch,
   updateBatchStage,
   saveBatchCOA,
   getInventory,
@@ -263,6 +265,8 @@ router.post('/production/receipts', createReceipt);
 router.patch('/production/receipts/:id', updateReceipt);
 router.get('/production/batches', getBatches);
 router.post('/production/batches', createBatch);
+router.patch('/production/batches/:id', updateBatch);
+router.delete('/production/batches/:id', deleteBatch);
 router.patch('/production/batches/:id/stage', updateBatchStage);
 router.patch('/production/batches/:id/coa', saveBatchCOA);
 router.post('/production/batches/:id/coa', saveBatchCOA);

@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { memoryStore, ALL_SYSTEM_MODULES } from '../services/storeService';
+import { memoryStore, ALL_SYSTEM_MODULES, saveStore } from '../services/storeService';
 import { User } from '../models/User';
 
 export const login = async (req: Request, res: Response) => {
@@ -19,7 +19,12 @@ export const login = async (req: Request, res: Response) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
+    if (user.isActive === false) {
+      return res.status(403).json({ error: 'Account is suspended. Please contact Admin.' });
+    }
+
     user.lastLogin = new Date();
+    saveStore('users');
 
     // Log the login activity
     memoryStore.activityLogs.unshift({
@@ -32,6 +37,7 @@ export const login = async (req: Request, res: Response) => {
       userName: user.name,
       timestamp: new Date()
     });
+    saveStore('activityLogs');
 
     const safeUser = {
       _id: user._id,
@@ -40,6 +46,7 @@ export const login = async (req: Request, res: Response) => {
       role: user.role,
       modules: user.modules,
       avatar: user.avatar,
+      isActive: true,
       lastLogin: user.lastLogin
     };
 
@@ -55,16 +62,23 @@ export const login = async (req: Request, res: Response) => {
 
 export const getMe = async (req: Request, res: Response) => {
   try {
-    const email = (req.query.email as string || '').toLowerCase();
-    const user = memoryStore.users.find(u => u.email.toLowerCase() === email) || memoryStore.users[0];
+    const email = (req.query.email as string || '').trim().toLowerCase();
+    const user = email
+      ? memoryStore.users.find(u => u.email.toLowerCase() === email)
+      : memoryStore.users[0];
+
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
 
     const safeUser = {
       _id: user._id,
       name: user.name,
       email: user.email,
       role: user.role,
-      modules: user.modules,
-      avatar: user.avatar
+      modules: user.modules || [],
+      avatar: user.avatar,
+      isActive: user.isActive !== false
     };
 
     return res.json(safeUser);
@@ -110,20 +124,20 @@ export const createUser = async (req: Request, res: Response) => {
 
     // Module assignment with intelligent role defaults
     let assignedModules: string[] = [];
-    if (Array.isArray(modules) && modules.length > 0) {
+    if (Array.isArray(modules)) {
       assignedModules = modules;
-    } else if (assignedRole === 'Admin' || assignedRole === 'Founder') {
+    } else if (assignedRole === 'Admin' || assignedRole === 'Founder' || assignedRole === 'Founder / Admin') {
       assignedModules = ALL_SYSTEM_MODULES;
-    } else if (assignedRole === 'Batch Staff' || assignedRole === 'Factory Staff') {
-      assignedModules = ['production', 'factory', 'batches', 'inventory'];
+    } else if (assignedRole.includes('Batch') || assignedRole.includes('Factory')) {
+      assignedModules = ['factory', 'production', 'batches', 'inventory', 'dashboard'];
     } else if (assignedRole === 'Procurement Manager') {
       assignedModules = ['procurement', 'farmers', 'catalog', 'npd', 'dashboard'];
     } else if (assignedRole === 'Marketing Lead') {
       assignedModules = ['marketing', 'board', 'calendar', 'shoots', 'ads', 'statics', 'influencers', 'analytics', 'skus', 'dashboard'];
     } else if (assignedRole === 'Ops Head') {
-      assignedModules = ['production', 'procurement', 'planning', 'catalog', 'inventory', 'attendance', 'dashboard'];
+      assignedModules = ['factory', 'production', 'batches', 'procurement', 'planning', 'catalog', 'inventory', 'attendance', 'dashboard'];
     } else {
-      assignedModules = ['production', 'procurement', 'dashboard'];
+      assignedModules = ['dashboard'];
     }
 
     const defaultAvatar =
@@ -153,6 +167,7 @@ export const createUser = async (req: Request, res: Response) => {
     };
 
     memoryStore.users.push(newUser);
+    saveStore('users');
 
     // Save to Mongo if connected
     try {
@@ -182,6 +197,7 @@ export const createUser = async (req: Request, res: Response) => {
       userName: req.body.adminName || 'Admin',
       timestamp: new Date()
     });
+    saveStore('activityLogs');
 
     const safeUser = {
       _id: newUser._id,
@@ -217,6 +233,7 @@ export const updateUser = async (req: Request, res: Response) => {
     if (modules !== undefined && Array.isArray(modules)) user.modules = modules;
     if (isActive !== undefined) user.isActive = Boolean(isActive);
     if (avatar !== undefined) user.avatar = avatar;
+    saveStore('users');
 
     // Update in Mongo if connected
     try {
@@ -248,6 +265,7 @@ export const updateUser = async (req: Request, res: Response) => {
       userName: req.body.adminName || 'Admin',
       timestamp: new Date()
     });
+    saveStore('activityLogs');
 
     const safeUser = {
       _id: user._id,
@@ -280,6 +298,7 @@ export const deleteUser = async (req: Request, res: Response) => {
     }
 
     const deleted = memoryStore.users.splice(idx, 1)[0];
+    saveStore('users');
 
     // Delete in Mongo if connected
     try {
@@ -301,6 +320,7 @@ export const deleteUser = async (req: Request, res: Response) => {
       userName: 'Admin',
       timestamp: new Date()
     });
+    saveStore('activityLogs');
 
     return res.json({ success: true, message: `User ${deleted.email} removed` });
   } catch (error: any) {

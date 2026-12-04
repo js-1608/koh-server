@@ -137,7 +137,22 @@ export const createReceipt = async (req: Request, res: Response) => {
 export const updateReceipt = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { modeOfTransport, transportCost, ratePerKg, vehicleNumber, paymentStatus, notes } = req.body;
+    const {
+      produce,
+      initialWeightKg,
+      farmerId,
+      farmerName,
+      farmLocation,
+      status,
+      batchCode,
+      modeOfTransport,
+      transportCost,
+      ratePerKg,
+      vehicleNumber,
+      paymentStatus,
+      notes,
+      adminName
+    } = req.body;
 
     const index = memoryStore.receipts.findIndex(r => r._id === id || r.rmId === id);
     if (index === -1) {
@@ -145,11 +160,17 @@ export const updateReceipt = async (req: Request, res: Response) => {
     }
 
     const receipt = memoryStore.receipts[index];
+    if (produce !== undefined) receipt.produce = produce;
+    if (initialWeightKg !== undefined) receipt.initialWeightKg = Number(initialWeightKg) || 0;
+    if (farmerId !== undefined) receipt.farmerId = farmerId;
+    if (farmerName !== undefined) receipt.farmerName = farmerName;
+    if (farmLocation !== undefined) receipt.farmLocation = farmLocation;
+    if (status !== undefined) receipt.status = status;
+    if (batchCode !== undefined) receipt.batchCode = batchCode;
     if (modeOfTransport !== undefined) receipt.modeOfTransport = modeOfTransport;
     if (vehicleNumber !== undefined) (receipt as any).vehicleNumber = vehicleNumber;
     if (ratePerKg !== undefined) {
       receipt.ratePerKg = Number(ratePerKg);
-      receipt.totalProduceCost = receipt.initialWeightKg * receipt.ratePerKg;
     }
     if (transportCost !== undefined) {
       receipt.transportCost = Number(transportCost);
@@ -165,6 +186,19 @@ export const updateReceipt = async (req: Request, res: Response) => {
 
     memoryStore.receipts[index] = receipt;
     saveStore('receipts');
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'update',
+      title: `Receipt Corrected: ${receipt.rmId}`,
+      description: `Admin updated receipt ${receipt.rmId} (${receipt.produce}, ${receipt.initialWeightKg} kg).`,
+      entityId: receipt.rmId,
+      userName: adminName || 'Admin',
+      timestamp: new Date()
+    });
+    saveStore('activityLogs');
+
     return res.json(receipt);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -542,6 +576,210 @@ export const updateBatchStage = async (req: Request, res: Response) => {
     saveStore('activityLogs');
 
     return res.json(batch);
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const updateBatch = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const payload = req.body || {};
+
+    const index = memoryStore.batches.findIndex(b => b._id === id || b.batchCode === id);
+    if (index === -1) {
+      return res.status(404).json({ error: 'Batch not found' });
+    }
+
+    const batch = memoryStore.batches[index] as any;
+    const previousCode = batch.batchCode;
+
+    if (payload.batchCode !== undefined && String(payload.batchCode).trim()) {
+      batch.batchCode = String(payload.batchCode).trim();
+    }
+    if (payload.produce !== undefined) batch.produce = String(payload.produce).trim();
+    if (payload.farmerId !== undefined) batch.farmerId = payload.farmerId;
+    if (payload.farmerName !== undefined) batch.farmerName = payload.farmerName;
+    if (payload.receiptWeekLabel !== undefined) batch.receiptWeekLabel = payload.receiptWeekLabel;
+    if (payload.currentStage !== undefined) batch.currentStage = payload.currentStage;
+    if (payload.status !== undefined) batch.status = payload.status;
+    if (payload.totalRawKg !== undefined) batch.totalRawKg = Number(payload.totalRawKg) || 0;
+    if (payload.totalFinishedKg !== undefined) batch.totalFinishedKg = Number(payload.totalFinishedKg) || 0;
+    if (payload.totalBatchCost !== undefined) batch.totalBatchCost = Number(payload.totalBatchCost) || 0;
+
+    if (payload.sorting && typeof payload.sorting === 'object') {
+      const merged = { ...(batch.sorting || {}), ...payload.sorting };
+      const raw = Number(merged.rawWeightKg ?? batch.totalRawKg) || 0;
+      const sorted = Number(merged.sortedWeightKg) || 0;
+      const rejection = Math.max(0, parseFloat((raw - sorted).toFixed(2)));
+      const rejectionPct = raw > 0 ? parseFloat(((rejection / raw) * 100).toFixed(2)) : 0;
+      batch.sorting = {
+        ...merged,
+        rawWeightKg: raw,
+        sortedWeightKg: sorted,
+        rejectionWeightKg: payload.sorting.rejectionWeightKg !== undefined ? Number(payload.sorting.rejectionWeightKg) : rejection,
+        rejectionRatePercent: payload.sorting.rejectionRatePercent !== undefined ? Number(payload.sorting.rejectionRatePercent) : rejectionPct
+      };
+      if (payload.totalRawKg === undefined) {
+        batch.totalRawKg = raw;
+      }
+    }
+
+    if (payload.dehydration && typeof payload.dehydration === 'object') {
+      const merged = { ...(batch.dehydration || {}), ...payload.dehydration };
+      const preDry = Number(merged.preDryWeightKg) || 0;
+      const postDry = Number(merged.postDryWeightKg) || 0;
+      const yieldPct = preDry > 0 ? parseFloat(((postDry / preDry) * 100).toFixed(2)) : 0;
+      const dehydrationDate = merged.dehydrationDate || new Date().toISOString().slice(0, 10);
+      const startTime = merged.startTime || '';
+      const endTime = merged.endTime || '';
+      const parsedStart = startTime ? new Date(`${dehydrationDate}T${startTime}`) : merged.startedAt;
+      const parsedEnd = endTime ? new Date(`${dehydrationDate}T${endTime}`) : merged.completedAt;
+
+      batch.dehydration = {
+        ...merged,
+        tempC: Number(merged.tempC) || 0,
+        preDryWeightKg: preDry,
+        postDryWeightKg: postDry,
+        yieldPercent: payload.dehydration.yieldPercent !== undefined ? Number(payload.dehydration.yieldPercent) : yieldPct,
+        labourCost: Number(merged.labourCost) || 0,
+        utilityCost: Number(merged.utilityCost) || 0,
+        dehydrationDate,
+        startTime,
+        endTime,
+        startedAt: parsedStart && !isNaN(new Date(parsedStart).getTime()) ? parsedStart : merged.startedAt,
+        completedAt: parsedEnd && !isNaN(new Date(parsedEnd).getTime()) ? parsedEnd : merged.completedAt
+      };
+    }
+
+    if (payload.powdering && typeof payload.powdering === 'object') {
+      const merged = { ...(batch.powdering || {}), ...payload.powdering };
+      const isPowdered = Boolean(merged.isPowdered);
+      const preSieved = Number(merged.preSievedWeightKg) || 0;
+      const powdered = Number(merged.powderedWeightKg) || 0;
+      const loss = isPowdered ? Math.max(0, parseFloat((preSieved - powdered).toFixed(2))) : 0;
+
+      batch.powdering = {
+        ...merged,
+        isPowdered,
+        preSievedWeightKg: preSieved,
+        powderedWeightKg: powdered,
+        lossWeightKg: payload.powdering.lossWeightKg !== undefined ? Number(payload.powdering.lossWeightKg) : loss
+      };
+      if (payload.totalFinishedKg === undefined && powdered > 0) {
+        batch.totalFinishedKg = powdered;
+      }
+    }
+
+    if (payload.packing && typeof payload.packing === 'object') {
+      const merged = { ...(batch.packing || {}), ...payload.packing };
+      const packWeightGm = Number(merged.packWeightGm) || 100;
+      const finishedKg = Number(merged.totalFinishedKg ?? batch.totalFinishedKg) || 0;
+      const computedPacks = packWeightGm > 0 && finishedKg > 0 ? Math.floor((finishedKg * 1000) / packWeightGm) : (Number(merged.totalPacksProduced) || 0);
+
+      batch.packing = {
+        ...merged,
+        packWeightGm,
+        totalFinishedKg: finishedKg,
+        totalPacksProduced: payload.packing.totalPacksProduced !== undefined ? Number(payload.packing.totalPacksProduced) : computedPacks,
+        packagingCost: Number(merged.packagingCost) || 0
+      };
+    }
+
+    if (payload.dispatch && typeof payload.dispatch === 'object') {
+      const merged = { ...(batch.dispatch || {}), ...payload.dispatch };
+      batch.dispatch = {
+        ...merged,
+        qualitySignOff: Boolean(merged.qualitySignOff),
+        dispatchedPacks: Number(merged.dispatchedPacks) || 0
+      };
+      if (batch.dispatch.status === 'delivered' && payload.currentStage === undefined) {
+        batch.currentStage = 'completed';
+        batch.status = 'completed';
+      }
+    }
+
+    if (previousCode !== batch.batchCode && Array.isArray(batch.rmIds)) {
+      memoryStore.receipts.forEach(r => {
+        if (r.batchCode === previousCode || batch.rmIds.includes(r.rmId)) {
+          r.batchCode = batch.batchCode;
+        }
+      });
+      saveStore('receipts');
+    }
+
+    memoryStore.batches[index] = batch;
+    saveStore('batches');
+
+    try {
+      await ProductionBatch.findOneAndUpdate(
+        { $or: [{ _id: id }, { batchCode: previousCode }] },
+        { $set: { ...batch, updatedAt: new Date() } }
+      );
+    } catch (dbErr) {
+      // resilient in memory + sync mode
+    }
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'admin_edit',
+      title: `Factory Batch Edited: ${batch.batchCode}`,
+      description: `Admin corrected batch ${batch.batchCode} (${batch.produce}, Stage: ${batch.currentStage}).`,
+      entityId: batch.batchCode,
+      userName: payload.adminName || payload.userName || 'Admin',
+      timestamp: new Date()
+    });
+    saveStore('activityLogs');
+
+    return res.json({ success: true, batch: enrichBatchWithFarmerAndWeek(batch) });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const deleteBatch = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const index = memoryStore.batches.findIndex(b => b._id === id || b.batchCode === id);
+    if (index === -1) {
+      return res.status(404).json({ error: 'Batch not found' });
+    }
+
+    const removed = memoryStore.batches.splice(index, 1)[0];
+
+    // Release receipts tied only to this batch
+    if (Array.isArray(removed.rmIds) && removed.rmIds.length > 0) {
+      memoryStore.receipts.forEach(r => {
+        if (removed.rmIds.includes(r.rmId) && r.batchCode === removed.batchCode) {
+          r.batchCode = undefined;
+          r.status = 'received';
+        }
+      });
+      saveStore('receipts');
+    }
+
+    saveStore('batches');
+
+    try {
+      await ProductionBatch.deleteOne({ $or: [{ _id: id }, { batchCode: removed.batchCode }] });
+    } catch (dbErr) {
+      // resilient
+    }
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'delete',
+      title: `Batch Deleted: ${removed.batchCode}`,
+      description: `Admin deleted factory batch ${removed.batchCode} (${removed.produce}).`,
+      entityId: removed.batchCode,
+      userName: (req.body && req.body.adminName) || 'Admin',
+      timestamp: new Date()
+    });
+    saveStore('activityLogs');
+
+    return res.json({ success: true, message: `Batch ${removed.batchCode} deleted` });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
