@@ -40,6 +40,7 @@ import {
   deleteRecipe,
   getPackages,
   createPackage,
+  deletePackage,
   getProductTrace
 } from '../controllers/productionController';
 import {
@@ -290,6 +291,7 @@ router.delete('/production/recipes/:id', deleteRecipe);
 // Packing Stage Multi-Batch Mixing & Output Management
 router.get('/production/packages', getPackages);
 router.post('/production/packages', createPackage);
+router.delete('/production/packages/:id', deletePackage);
 
 // Product History & Complete Lineage Traceability
 router.get('/production/trace/:id', getProductTrace);

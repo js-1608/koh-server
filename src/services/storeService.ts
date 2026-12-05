@@ -233,12 +233,14 @@ export interface IStorePackage {
   outputId: string; // e.g. OP-20261015-01
   productId: string; // e.g. OP-20261015-01
   skuId?: string;
+  skuCode?: string;
   skuName: string;
   skuSize: string; // '2kg' | '4kg' | '6kg' | ...
   skuSizeKg: number;
   channel: string;
   totalPacksProduced: number;
   totalFinishedKg: number;
+  netPackedKg?: number;
   weightReturnedKg: number;
   lotNumber: string;
   expiryDate: Date | string;
