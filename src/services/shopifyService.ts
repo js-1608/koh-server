@@ -353,3 +353,156 @@ function generateSimulatedCouponSales(couponCode: string, notice: string): IShop
     syncedAt: now.toISOString()
   };
 }
+
+export interface IShopifyCatalogVariantItem {
+  productId: string;
+  variantId: string;
+  inventoryItemId?: string;
+  title: string;
+  variantTitle: string;
+  skuCode: string;
+  produceSource: string;
+  packWeightGm: number;
+  price: number;
+  available: boolean;
+  inventoryQuantity: number | null;
+}
+
+export interface IShopifyCatalogSyncResult {
+  success: boolean;
+  mode: 'admin_api' | 'storefront_catalog' | 'unconfigured';
+  storeDomain: string;
+  products: IShopifyCatalogVariantItem[];
+  message: string;
+  syncedAt: string;
+}
+
+const inferProduceSourceFromTitle = (title: string): string => {
+  const known = [
+    'Beetroot Pesarattu', 'Plantain Pesarattu', 'Ash Gourd', 'Curry Leaf', 'Bitter Gourd',
+    'Moringa', 'Amla', 'Beetroot', 'Carrot', 'Ginger', 'Tomato', 'Gongura', 'Mint',
+    'Banana', 'Spinach', 'Turmeric', 'Green Chilli', 'Sapota', 'Strawberry', 'ABC'
+  ];
+  const lower = (title || '').toLowerCase();
+  for (const item of known) {
+    if (lower.includes(item.toLowerCase())) return item;
+  }
+  return 'Produce';
+};
+
+/**
+ * Fetches live Shopify product catalog and inventory quantities.
+ * Uses Admin REST API when SHOPIFY_ADMIN_ACCESS_TOKEN is configured;
+ * otherwise reads the live public storefront /products.json endpoint
+ * for real SKU codes, pack weights, pricing & live availability.
+ */
+export async function fetchShopifyCatalogProducts(): Promise<IShopifyCatalogSyncResult> {
+  const status = getShopifyConfigStatus();
+  const domain = status.storeDomain || 'www.kohfoods.in';
+  const now = new Date().toISOString();
+
+  // 1. Live Shopify Admin API if valid token is configured
+  if (status.configured && status.storeDomain) {
+    try {
+      const token = (process.env.SHOPIFY_ADMIN_ACCESS_TOKEN || process.env.SHOPIFY_ACCESS_TOKEN || '').trim();
+      const url = `https://${status.storeDomain}/admin/api/${status.apiVersion}/products.json?limit=250`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          'X-Shopify-Access-Token': token,
+          'Content-Type': 'application/json'
+        }
+      });
+
+      if (res.ok) {
+        const data: any = await res.json();
+        const items: IShopifyCatalogVariantItem[] = [];
+        for (const p of (data.products || [])) {
+          for (const v of (p.variants || [])) {
+            const skuCode = String(v.sku || `SHOP-${v.id}`).trim();
+            const qty = typeof v.inventory_quantity === 'number' ? v.inventory_quantity : 0;
+            items.push({
+              productId: String(p.id),
+              variantId: String(v.id),
+              inventoryItemId: v.inventory_item_id ? String(v.inventory_item_id) : undefined,
+              title: p.title,
+              variantTitle: v.title || 'Default Title',
+              skuCode,
+              produceSource: inferProduceSourceFromTitle(p.title),
+              packWeightGm: Number(v.grams) || 100,
+              price: parseFloat(v.price || '0') || 0,
+              available: qty > 0,
+              inventoryQuantity: qty
+            });
+          }
+        }
+        return {
+          success: true,
+          mode: 'admin_api',
+          storeDomain: status.storeDomain,
+          products: items,
+          message: `Synced ${items.length} live variants with inventory quantities from Shopify Admin API (${status.storeDomain}).`,
+          syncedAt: now
+        };
+      }
+    } catch (err: any) {
+      console.warn('[Shopify Admin Catalog Sync fallback to storefront]:', err.message);
+    }
+  }
+
+  // 2. Fallback to live public Shopify storefront /products.json
+  try {
+    const publicHost = domain.includes('myshopify.com') ? domain : domain;
+    const url = `https://${publicHost}/products.json?limit=250`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'User-Agent': 'koh-command-center/1.0' }
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const data: any = await res.json();
+    const items: IShopifyCatalogVariantItem[] = [];
+    for (const p of (data.products || [])) {
+      for (const v of (p.variants || [])) {
+        const skuCode = String(v.sku || `SHOP-${v.id}`).trim();
+        const grams = Number(v.grams) || (() => {
+          const m = `${p.title} ${v.title}`.match(/(\d+)\s*g/i);
+          return m ? Number(m[1]) : 100;
+        })();
+        items.push({
+          productId: String(p.id),
+          variantId: String(v.id),
+          title: p.title,
+          variantTitle: v.title || 'Default Title',
+          skuCode,
+          produceSource: inferProduceSourceFromTitle(p.title),
+          packWeightGm: grams,
+          price: parseFloat(v.price || '0') || 0,
+          available: Boolean(v.available),
+          inventoryQuantity: null
+        });
+      }
+    }
+
+    return {
+      success: true,
+      mode: 'storefront_catalog',
+      storeDomain: publicHost,
+      products: items,
+      message: `Synced ${items.length} live Shopify SKUs from ${publicHost}. Set valid SHOPIFY_ADMIN_ACCESS_TOKEN (shpat_...) in server/.env for automated exact Shopify unit counts.`,
+      syncedAt: now
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      mode: 'unconfigured',
+      storeDomain: domain,
+      products: [],
+      message: `Could not reach Shopify store (${domain}): ${err.message}`,
+      syncedAt: now
+    };
+  }
+}

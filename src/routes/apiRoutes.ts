@@ -14,6 +14,8 @@ import {
   updateBatchStage,
   saveBatchCOA,
   getInventory,
+  upsertFactoryPowder,
+  importOpeningFactoryPowder,
   getEquipment,
   createEquipment,
   updateEquipment,
@@ -92,6 +94,10 @@ import {
   getSkus,
   createSku,
   updateSku,
+  updateSkuChannels,
+  deleteSku,
+  syncShopifyCatalog,
+  getChannelStatus,
   getComplianceTests,
   createComplianceTest
 } from '../controllers/catalogController';
@@ -272,6 +278,8 @@ router.patch('/production/batches/:id/stage', updateBatchStage);
 router.patch('/production/batches/:id/coa', saveBatchCOA);
 router.post('/production/batches/:id/coa', saveBatchCOA);
 router.get('/production/inventory', getInventory);
+router.post('/production/factory-powder', upsertFactoryPowder);
+router.post('/production/factory-powder/bulk', importOpeningFactoryPowder);
 router.get('/production/factory-analysis', getFactoryAnalysis);
 
 // Powdering Stage Multi-Batch Operations
@@ -375,9 +383,15 @@ router.delete('/inventory/purchase-orders/:id', deletePurchaseOrder);
 router.get('/catalog/skus', getSkus);
 router.post('/catalog/skus', createSku);
 router.patch('/catalog/skus/:id', updateSku);
+router.patch('/catalog/skus/:id/channels', updateSkuChannels);
+router.delete('/catalog/skus/:id', deleteSku);
+router.post('/catalog/sync-shopify', syncShopifyCatalog);
+router.get('/catalog/channel-status', getChannelStatus);
 router.get('/skus', getSkus);
 router.post('/skus', createSku);
 router.patch('/skus/:id', updateSku);
+router.patch('/skus/:id/channels', updateSkuChannels);
+router.delete('/skus/:id', deleteSku);
 router.get('/catalog/compliance', getComplianceTests);
 router.post('/catalog/compliance', createComplianceTest);
 

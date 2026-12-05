@@ -284,6 +284,20 @@ export interface IStoreSKU {
   cogs: number;
   grossMarginPercent: number;
   currentStock: number;
+  channelStock?: {
+    amazon: number;
+    shopify: number;
+    factory: number;
+    blinkit?: number;
+    b2b?: number;
+  };
+  amazonAsin?: string;
+  amazonSku?: string;
+  shopifyProductId?: string;
+  shopifyVariantId?: string;
+  shopifyInventoryItemId?: string;
+  shopifyAvailable?: boolean;
+  lastChannelSyncAt?: Date | string;
   reorderThreshold: number;
   platforms: {
     amazon: boolean;

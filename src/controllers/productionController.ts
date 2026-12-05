@@ -959,8 +959,17 @@ export const syncSkuStockFromPacking = ({
   }
 
   if (matchedSku) {
-    const prevStock = Number(matchedSku.currentStock) || 0;
-    matchedSku.currentStock = prevStock + Math.max(0, Number(packsCount) || 0);
+    const addQty = Math.max(0, Number(packsCount) || 0);
+    if (!matchedSku.channelStock) {
+      matchedSku.channelStock = { factory: Number(matchedSku.currentStock) || 0, amazon: 0, shopify: 0 };
+    }
+    matchedSku.channelStock.factory = (Number(matchedSku.channelStock.factory) || 0) + addQty;
+    matchedSku.currentStock =
+      (Number(matchedSku.channelStock.factory) || 0) +
+      (Number(matchedSku.channelStock.amazon) || 0) +
+      (Number(matchedSku.channelStock.shopify) || 0) +
+      (Number(matchedSku.channelStock.blinkit) || 0) +
+      (Number(matchedSku.channelStock.b2b) || 0);
     const threshold = Number(matchedSku.reorderThreshold) || 50;
     matchedSku.status =
       matchedSku.currentStock <= 0
@@ -1000,6 +1009,7 @@ export const syncSkuStockFromPacking = ({
     cogs,
     grossMarginPercent: margin,
     currentStock: Math.max(0, Number(packsCount) || 0),
+    channelStock: { factory: Math.max(0, Number(packsCount) || 0), amazon: 0, shopify: 0 },
     reorderThreshold: 50,
     platforms: { amazon: true, blinkit: true, d2c: true, b2b: true, instamart: false, zepto: false },
     fssaiLicenseNumber: '13621014000321',
@@ -1040,6 +1050,7 @@ export const getInventory = async (req: Request, res: Response) => {
           initialPowderedKg,
           consumedKg,
           availableKg,
+          notes: b.powdering?.notes || b.sorting?.notes || '',
           powderedAt: b.powdering?.powderedAt || b.createdAt
         };
       });
@@ -1084,6 +1095,215 @@ export const getInventory = async (req: Request, res: Response) => {
 // ==========================================
 // EQUIPMENT ENDPOINTS
 // ==========================================
+export const upsertFactoryPowder = async (req: Request, res: Response) => {
+  try {
+    const { batchId, produce, quantityKg, notes, meshSize, batchCode } = req.body;
+    const qty = Math.max(0, parseFloat(String(quantityKg || 0)));
+
+    if (!batchId && !produce) {
+      return res.status(400).json({ error: 'Produce name or batchId is required' });
+    }
+
+    if (batchId) {
+      const batch = memoryStore.batches.find(b => b._id === batchId || b.batchCode === batchId);
+      if (!batch) return res.status(404).json({ error: 'Batch not found' });
+
+      batch.remainingKg = qty;
+      batch.powdering = {
+        ...batch.powdering,
+        isPowdered: true,
+        powderedWeightKg: Math.max(Number(batch.powdering?.powderedWeightKg) || 0, qty),
+        notes: notes !== undefined ? notes : batch.powdering?.notes
+      };
+      if (qty > 0.05 && batch.currentStage === 'completed') {
+        batch.currentStage = 'packing';
+        batch.status = 'active';
+      }
+      saveStore('batches');
+      return res.json({ success: true, batch });
+    }
+
+    const cleanProduce = String(produce).trim();
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const slug = cleanProduce.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) || 'PWD';
+    const existingOpen = memoryStore.batches.find(
+      b => b.batchCode?.startsWith(`BC-OPEN-${slug}`) || (b.produce?.toLowerCase() === cleanProduce.toLowerCase() && b.powdering?.notes?.includes('Opening Stock'))
+    );
+
+    if (existingOpen) {
+      existingOpen.remainingKg = qty;
+      existingOpen.totalFinishedKg = qty;
+      existingOpen.currentStage = qty > 0 ? 'packing' : 'completed';
+      existingOpen.status = qty > 0 ? 'active' : 'completed';
+      existingOpen.powdering = {
+        ...existingOpen.powdering,
+        isPowdered: true,
+        preSievedWeightKg: qty,
+        powderedWeightKg: qty,
+        notes: notes !== undefined ? notes : (existingOpen.powdering?.notes || 'Factory Powder Opening Stock')
+      };
+      saveStore('batches');
+      return res.json({ success: true, batch: existingOpen });
+    }
+
+    const week = getWeekNumber(new Date());
+    const generatedCode = (batchCode || '').trim() || `BC-OPEN-${slug}-${todayStr.slice(2, 6)}`;
+    const newBatch: any = {
+      _id: `btc_open_${slug.toLowerCase()}_${Date.now()}`,
+      batchCode: generatedCode,
+      produce: cleanProduce,
+      farmerId: 'factory_stock',
+      farmerName: 'Factory Inventory',
+      receiptWeek: week.week,
+      receiptWeekYear: week.year,
+      receiptWeekLabel: week.label,
+      rmIds: [],
+      currentStage: 'packing',
+      sorting: { rawWeightKg: qty * 10, sortedWeightKg: qty * 10, rejectionWeightKg: 0, rejectionRatePercent: 0 },
+      dehydration: {
+        dryerId: 'Factory Pool',
+        shift: 'Morning (6am-2pm)',
+        tempC: 55,
+        fanSpeed: 'Standard',
+        preProcessSteps: ['Opening Stock'],
+        preDryWeightKg: qty * 10,
+        postDryWeightKg: qty,
+        yieldPercent: 10,
+        labourCost: 0
+      },
+      powdering: {
+        isPowdered: true,
+        preSievedWeightKg: qty,
+        powderedWeightKg: qty,
+        meshSize: meshSize || '80 Mesh',
+        lossWeightKg: 0,
+        powderedAt: new Date(),
+        notes: notes || 'Opening Stock'
+      },
+      packing: {
+        outputId: '',
+        skuName: '',
+        packWeightGm: 100,
+        channel: 'B2C (Retail/D2C)',
+        totalPacksProduced: 0,
+        totalFinishedKg: 0,
+        packagingCost: 0,
+        lotNumber: `LOT-${slug}`,
+        bestBefore: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)
+      },
+      dispatch: { destination: '', qualitySignOff: false, status: 'pending_qc', dispatchedPacks: 0 },
+      totalRawKg: qty * 10,
+      totalFinishedKg: qty,
+      remainingKg: qty,
+      totalBatchCost: 0,
+      status: 'active',
+      createdAt: new Date()
+    };
+
+    memoryStore.batches.push(newBatch);
+    saveStore('batches');
+    return res.status(201).json({ success: true, batch: newBatch });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const importOpeningFactoryPowder = async (req: Request, res: Response) => {
+  try {
+    const items: Array<{ produce: string; quantityKg: number; notes?: string }> = Array.isArray(req.body?.items)
+      ? req.body.items
+      : [];
+    if (items.length === 0) {
+      return res.status(400).json({ error: 'Provide items array [{ produce, quantityKg, notes? }]' });
+    }
+
+    const results: any[] = [];
+    const week = getWeekNumber(new Date());
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+    items.forEach((entry, idx) => {
+      const cleanProduce = String(entry.produce || '').trim();
+      const qty = Math.max(0, parseFloat(String(entry.quantityKg || 0)));
+      if (!cleanProduce) return;
+
+      const slug = cleanProduce.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) || `P${idx + 1}`;
+      const openCode = `BC-OPEN-${String(idx + 1).padStart(2, '0')}-${slug}`;
+      const existing = memoryStore.batches.find(b => b.batchCode === openCode);
+
+      if (existing) {
+        existing.produce = cleanProduce;
+        existing.remainingKg = qty;
+        existing.totalFinishedKg = qty;
+        existing.powdering.powderedWeightKg = qty;
+        existing.powdering.preSievedWeightKg = qty;
+        existing.powdering.notes = entry.notes ?? existing.powdering.notes ?? 'Opening Stock';
+        existing.currentStage = qty > 0 ? 'packing' : 'completed';
+        existing.status = qty > 0 ? 'active' : 'completed';
+        results.push(existing);
+      } else {
+        const batch: any = {
+          _id: `btc_open_${String(idx + 1).padStart(2, '0')}_${slug.toLowerCase()}`,
+          batchCode: openCode,
+          produce: cleanProduce,
+          farmerId: 'factory_stock',
+          farmerName: 'Factory Inventory',
+          receiptWeek: week.week,
+          receiptWeekYear: week.year,
+          receiptWeekLabel: week.label,
+          rmIds: [],
+          currentStage: qty > 0 ? 'packing' : 'completed',
+          sorting: { rawWeightKg: qty * 10, sortedWeightKg: qty * 10, rejectionWeightKg: 0, rejectionRatePercent: 0 },
+          dehydration: {
+            dryerId: 'Factory Pool',
+            shift: 'Morning (6am-2pm)',
+            tempC: 55,
+            fanSpeed: 'Standard',
+            preProcessSteps: ['Opening Stock'],
+            preDryWeightKg: qty * 10,
+            postDryWeightKg: qty,
+            yieldPercent: 10,
+            labourCost: 0
+          },
+          powdering: {
+            isPowdered: true,
+            preSievedWeightKg: qty,
+            powderedWeightKg: qty,
+            meshSize: '80 Mesh',
+            lossWeightKg: 0,
+            powderedAt: new Date(`${todayStr.slice(0, 4)}-${todayStr.slice(4, 6)}-${todayStr.slice(6, 8)}T09:00:00`),
+            notes: entry.notes || 'Opening Stock'
+          },
+          packing: {
+            outputId: '',
+            skuName: '',
+            packWeightGm: 100,
+            channel: 'B2C (Retail/D2C)',
+            totalPacksProduced: 0,
+            totalFinishedKg: 0,
+            packagingCost: 0,
+            lotNumber: `LOT-${slug}`,
+            bestBefore: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)
+          },
+          dispatch: { destination: '', qualitySignOff: false, status: 'pending_qc', dispatchedPacks: 0 },
+          totalRawKg: qty * 10,
+          totalFinishedKg: qty,
+          remainingKg: qty,
+          totalBatchCost: 0,
+          status: qty > 0 ? 'active' : 'completed',
+          createdAt: new Date()
+        };
+        memoryStore.batches.push(batch);
+        results.push(batch);
+      }
+    });
+
+    saveStore('batches');
+    return res.json({ success: true, count: results.length, batches: results });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
 export const getEquipment = async (req: Request, res: Response) => {
   try {
     return res.json(memoryStore.equipment || []);
@@ -2495,7 +2715,18 @@ export const deletePackage = async (req: Request, res: Response) => {
         s => s._id === removed.skuId || s.skuCode === removed.skuCode || s.name === removed.skuName
       );
       if (sku) {
-        sku.currentStock = Math.max(0, (Number(sku.currentStock) || 0) - (Number(removed.totalPacksProduced) || 0));
+        const subQty = Number(removed.totalPacksProduced) || 0;
+        if (sku.channelStock) {
+          sku.channelStock.factory = Math.max(0, (Number(sku.channelStock.factory) || 0) - subQty);
+          sku.currentStock =
+            (Number(sku.channelStock.factory) || 0) +
+            (Number(sku.channelStock.amazon) || 0) +
+            (Number(sku.channelStock.shopify) || 0) +
+            (Number(sku.channelStock.blinkit) || 0) +
+            (Number(sku.channelStock.b2b) || 0);
+        } else {
+          sku.currentStock = Math.max(0, (Number(sku.currentStock) || 0) - subQty);
+        }
         sku.status = sku.currentStock <= 0 ? 'out_of_stock' : (sku.currentStock <= (sku.reorderThreshold || 50) ? 'low_stock' : 'active');
       }
     }
