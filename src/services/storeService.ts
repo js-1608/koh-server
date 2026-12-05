@@ -265,8 +265,80 @@ export interface IStorePackage {
     gatePassNo?: string;
     invoiceNo?: string;
   };
+  availableUnits?: number;
+  allocatedUnits?: number;
+  returnedGoodUnits?: number;
+  damagedUnits?: number;
+  warehouse?: string;
   notes?: string;
   createdAt: Date;
+}
+
+export interface IStoreRetailOrderItem {
+  skuId?: string;
+  skuCode: string;
+  skuName: string;
+  quantity: number;
+  unitPrice?: number;
+}
+
+export interface IStoreRetailBatchAllocation {
+  packageId: string;
+  outputId: string;
+  batchCode: string;
+  sourceBatchCodes: string[];
+  lotNumber: string;
+  skuId?: string;
+  skuCode: string;
+  skuName: string;
+  unitsAllocated: number;
+  returnedGoodUnits: number;
+  returnedDamagedUnits: number;
+  manufacturedDate: Date | string;
+  expiryDate: Date | string;
+  qcStatus: string;
+  allocatedAt?: Date | string;
+}
+
+export interface IStoreRetailReturnRecord {
+  _id: string;
+  returnedAt: Date | string;
+  skuCode: string;
+  skuName: string;
+  packageId: string;
+  outputId: string;
+  batchCode: string;
+  lotNumber: string;
+  quantity: number;
+  condition: 'good' | 'damaged';
+  reason?: string;
+  processedBy?: string;
+}
+
+export interface IStoreRetailOrder {
+  _id: string;
+  orderNumber: string;
+  externalOrderId?: string;
+  channel: string;
+  warehouse: string;
+  customerName: string;
+  customerPhone?: string;
+  shippingCity?: string;
+  orderDate: Date | string;
+  status: 'pending' | 'packed_ready_to_ship' | 'dispatched' | 'delivered' | 'returned' | 'partially_returned' | 'cancelled';
+  items: IStoreRetailOrderItem[];
+  totalUnits: number;
+  totalAmount?: number;
+  batchAllocations: IStoreRetailBatchAllocation[];
+  returns: IStoreRetailReturnRecord[];
+  packedAt?: Date | string;
+  packedBy?: string;
+  trackingNumber?: string;
+  courier?: string;
+  source: 'shopify_sync' | 'shopify_webhook' | 'amazon_webhook' | 'channel_webhook' | 'manual';
+  notes?: string;
+  createdAt: Date | string;
+  updatedAt?: Date | string;
 }
 
 export interface IStoreSKU {
@@ -1164,6 +1236,7 @@ export interface IMemoryStore {
   adCreatives: IStoreAdCreative[];
   paidAds: IStorePaidAd[];
   packages: IStorePackage[];
+  retailOrders: IStoreRetailOrder[];
   planningScenarios?: any[];
   demandPlans?: any[];
   channelCustomStats?: {
@@ -1206,6 +1279,7 @@ export const ALL_SYSTEM_MODULES = [
   'factoverview',
   'factatt',
   'production',
+  'retail_dispatch',
   'planning',
   'npd',
   'inventory',
@@ -1292,6 +1366,7 @@ export const memoryStore: IMemoryStore = {
   organicPosts: [],
   collabs: [],
   packages: [],
+  retailOrders: [],
   planningScenarios: [],
   demandPlans: []
 };

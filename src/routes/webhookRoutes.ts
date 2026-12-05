@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { exec } from 'child_process';
 import fs from 'fs';
+import { ingestChannelOrderWebhook } from '../controllers/retailDispatchController';
 
 const router = Router();
 const DEPLOY_SECRET = process.env.DEPLOY_SECRET || 'koh_auto_deploy_2026';
@@ -82,5 +83,7 @@ router.get('/deploy/status', (req: Request, res: Response) => {
     return res.status(500).json({ error: err.message });
   }
 });
+
+router.post('/orders/:channel', ingestChannelOrderWebhook);
 
 export default router;

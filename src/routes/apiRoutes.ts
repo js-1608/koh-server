@@ -102,6 +102,19 @@ import {
   createComplianceTest
 } from '../controllers/catalogController';
 import {
+  getSuryapetStock,
+  getRetailOrders,
+  createRetailOrder,
+  packAndAllocateOrder,
+  updateRetailOrderStatus,
+  processOrderReturn,
+  traceRetailOrder,
+  traceBatchRecall,
+  syncChannelOrders,
+  ingestChannelOrderWebhook,
+  deleteRetailOrder
+} from '../controllers/retailDispatchController';
+import {
   getContentItems,
   createContentItem,
   updateContentItem,
@@ -303,6 +316,19 @@ router.delete('/production/packages/:id', deletePackage);
 
 // Product History & Complete Lineage Traceability
 router.get('/production/trace/:id', getProductTrace);
+
+// Retail Dispatch Inventory Tracking (Suryapet Warehouse, FEFO Allocation, Recall & Returns)
+router.get('/retail-dispatch/suryapet-stock', getSuryapetStock);
+router.get('/retail-dispatch/orders', getRetailOrders);
+router.post('/retail-dispatch/orders', createRetailOrder);
+router.post('/retail-dispatch/orders/:id/pack', packAndAllocateOrder);
+router.patch('/retail-dispatch/orders/:id/status', updateRetailOrderStatus);
+router.post('/retail-dispatch/orders/:id/return', processOrderReturn);
+router.delete('/retail-dispatch/orders/:id', deleteRetailOrder);
+router.post('/retail-dispatch/sync-channels', syncChannelOrders);
+router.get('/retail-dispatch/trace/order/:orderNumber', traceRetailOrder);
+router.get('/retail-dispatch/trace/batch/:batchQuery', traceBatchRecall);
+router.post('/webhooks/orders/:channel', ingestChannelOrderWebhook);
 
 // Equipment Sub-Module
 router.get('/production/equipment', getEquipment);

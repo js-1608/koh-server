@@ -562,6 +562,11 @@ export const updateBatchStage = async (req: Request, res: Response) => {
           remainingKg: newRemaining
         }],
         dispatch: { destination: 'Pending Stage 6 Dispatch', status: 'pending_qc' },
+        warehouse: 'Suryapet',
+        availableUnits: totalPacks,
+        allocatedUnits: 0,
+        returnedGoodUnits: 0,
+        damagedUnits: 0,
         createdAt: new Date()
       });
       saveStore('packages');
@@ -2648,6 +2653,11 @@ export const createPackage = async (req: Request, res: Response) => {
         invoiceNo: `INV-KOH-${todayStr}-${String(countToday).padStart(3, '0')}`
       },
       notes: req.body.notes || (sourceBatchesList.length > 1 ? `Multi-powder blend: ${sourceBatchesList.map(s => `${s.batchCode} (${s.quantityUsedKg}kg)`).join(', ')}` : `Single batch output from ${sourceBatchesList[0]?.batchCode}`),
+      warehouse: 'Suryapet',
+      availableUnits: packsCount,
+      allocatedUnits: 0,
+      returnedGoodUnits: 0,
+      damagedUnits: 0,
       createdAt: new Date()
     };
 

@@ -506,3 +506,109 @@ export async function fetchShopifyCatalogProducts(): Promise<IShopifyCatalogSync
     };
   }
 }
+
+export interface IShopifyLiveOrder {
+  externalOrderId: string;
+  orderNumber: string;
+  customerName: string;
+  customerPhone?: string;
+  shippingCity?: string;
+  orderDate: string;
+  totalAmount: number;
+  fulfillmentStatus: string;
+  items: Array<{
+    skuCode: string;
+    skuName: string;
+    quantity: number;
+    unitPrice: number;
+  }>;
+}
+
+/**
+ * Pulls recent online orders from Shopify Admin API when SHOPIFY_ADMIN_ACCESS_TOKEN is configured.
+ */
+export async function fetchShopifyRecentOrders(): Promise<{
+  success: boolean;
+  configured: boolean;
+  storeDomain: string | null;
+  orders: IShopifyLiveOrder[];
+  message: string;
+}> {
+  const status = getShopifyConfigStatus();
+  if (!status.configured || !status.storeDomain) {
+    return {
+      success: true,
+      configured: false,
+      storeDomain: status.storeDomain,
+      orders: [],
+      message: 'Shopify Admin API token not configured in server/.env. Orders can arrive instantly via Webhook (/api/webhooks/orders/shopify) or channel import.'
+    };
+  }
+
+  try {
+    const token = (process.env.SHOPIFY_ADMIN_ACCESS_TOKEN || process.env.SHOPIFY_ACCESS_TOKEN || '').trim();
+    const url = `https://${status.storeDomain}/admin/api/${status.apiVersion}/orders.json?status=any&limit=50`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'X-Shopify-Access-Token': token,
+        'Content-Type': 'application/json'
+      }
+    });
+
+    if (!res.ok) {
+      const txt = await res.text();
+      return {
+        success: false,
+        configured: true,
+        storeDomain: status.storeDomain,
+        orders: [],
+        message: `Shopify Orders API returned HTTP ${res.status}: ${txt}`
+      };
+    }
+
+    const data: any = await res.json();
+    const mapped: IShopifyLiveOrder[] = (data.orders || [])
+      .filter((o: any) => !o.cancelled_at)
+      .map((o: any) => {
+        const cust = o.customer || {};
+        const ship = o.shipping_address || {};
+        const name = `${cust.first_name || ship.first_name || ''} ${cust.last_name || ship.last_name || ''}`.trim()
+          || ship.name
+          || cust.email
+          || 'Shopify Customer';
+        return {
+          externalOrderId: String(o.id),
+          orderNumber: String(o.name || `#${o.order_number || o.id}`),
+          customerName: name,
+          customerPhone: ship.phone || cust.phone || '',
+          shippingCity: [ship.city, ship.province].filter(Boolean).join(', '),
+          orderDate: o.created_at || new Date().toISOString(),
+          totalAmount: parseFloat(o.total_price || '0') || 0,
+          fulfillmentStatus: o.fulfillment_status || 'unfulfilled',
+          items: (o.line_items || []).map((li: any) => ({
+            skuCode: String(li.sku || '').trim(),
+            skuName: `${li.title || 'Product'}${li.variant_title && li.variant_title !== 'Default Title' ? ` (${li.variant_title})` : ''}`,
+            quantity: Number(li.quantity) || 1,
+            unitPrice: parseFloat(li.price || '0') || 0
+          }))
+        };
+      });
+
+    return {
+      success: true,
+      configured: true,
+      storeDomain: status.storeDomain,
+      orders: mapped,
+      message: `Fetched ${mapped.length} live orders from Shopify (${status.storeDomain}).`
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      configured: true,
+      storeDomain: status.storeDomain,
+      orders: [],
+      message: `Shopify orders fetch failed: ${err.message}`
+    };
+  }
+}
