@@ -1205,7 +1205,7 @@ export const syncSkuStockFromPacking = ({
 
 export const getInventory = async (req: Request, res: Response) => {
   try {
-    const rawProduce = memoryStore.receipts.filter(r => r.status === 'received');
+    const rawProduce = memoryStore.receipts.filter(r => getReceiptRemainingRawKg(r) > 0.1);
     const inProcess = memoryStore.batches.filter(
       b => b.status === 'active' && b.currentStage !== 'completed' && !b.isCombinedInto
     );
