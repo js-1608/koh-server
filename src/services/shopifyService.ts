@@ -612,3 +612,58 @@ export async function fetchShopifyRecentOrders(): Promise<{
     };
   }
 }
+
+/**
+ * Outbound 2-way Shopify inventory push: updates live Shopify quantity to match Factory Warehouse ATP.
+ */
+let cachedShopifyLoc: { domain: string; locId: string | number } | null = null;
+
+export async function pushShopifyInventoryLevel(
+  inventoryItemId: string | undefined,
+  availableQty: number
+): Promise<{ pushed: boolean; reason: string }> {
+  const status = getShopifyConfigStatus();
+  if (!status.configured || !status.storeDomain) {
+    return { pushed: false, reason: 'SHOPIFY_ADMIN_ACCESS_TOKEN not configured' };
+  }
+  if (!inventoryItemId) {
+    return { pushed: false, reason: 'SKU missing shopifyInventoryItemId' };
+  }
+
+  try {
+    const token = (process.env.SHOPIFY_ADMIN_ACCESS_TOKEN || process.env.SHOPIFY_ACCESS_TOKEN || '').trim();
+    let primaryLocId: string | number | undefined =
+      cachedShopifyLoc && cachedShopifyLoc.domain === status.storeDomain ? cachedShopifyLoc.locId : undefined;
+
+    if (!primaryLocId) {
+      const locRes = await fetch(`https://${status.storeDomain}/admin/api/${status.apiVersion}/locations.json`, {
+        headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }
+      });
+      if (!locRes.ok) {
+        return { pushed: false, reason: `Shopify locations HTTP ${locRes.status}` };
+      }
+      const locData: any = await locRes.json();
+      primaryLocId = locData.locations?.[0]?.id;
+      if (!primaryLocId) {
+        return { pushed: false, reason: 'No primary Shopify location found' };
+      }
+      cachedShopifyLoc = { domain: status.storeDomain, locId: primaryLocId };
+    }
+
+    const setRes = await fetch(`https://${status.storeDomain}/admin/api/${status.apiVersion}/inventory_levels/set.json`, {
+      method: 'POST',
+      headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        location_id: primaryLocId,
+        inventory_item_id: Number(inventoryItemId) || inventoryItemId,
+        available: Math.max(0, Math.round(availableQty))
+      })
+    });
+    if (!setRes.ok) {
+      return { pushed: false, reason: `Shopify inventory set HTTP ${setRes.status}` };
+    }
+    return { pushed: true, reason: `Pushed ${availableQty} ATP units to Shopify (${status.storeDomain})` };
+  } catch (err: any) {
+    return { pushed: false, reason: err.message };
+  }
+}

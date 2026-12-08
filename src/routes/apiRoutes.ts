@@ -97,12 +97,15 @@ import {
   updateSkuChannels,
   deleteSku,
   syncShopifyCatalog,
+  pushAtpToShopify,
+  syncAmazonCatalog,
+  syncAllChannels,
   getChannelStatus,
   getComplianceTests,
   createComplianceTest
 } from '../controllers/catalogController';
 import {
-  getSuryapetStock,
+  getFactoryWarehouseStock,
   getRetailOrders,
   createRetailOrder,
   packAndAllocateOrder,
@@ -112,7 +115,10 @@ import {
   traceBatchRecall,
   syncChannelOrders,
   ingestChannelOrderWebhook,
-  deleteRetailOrder
+  deleteRetailOrder,
+  transferChannelStock,
+  getStockMovements,
+  getStructuredInventorySummary
 } from '../controllers/retailDispatchController';
 import {
   getContentItems,
@@ -317,8 +323,9 @@ router.delete('/production/packages/:id', deletePackage);
 // Product History & Complete Lineage Traceability
 router.get('/production/trace/:id', getProductTrace);
 
-// Retail Dispatch Inventory Tracking (Suryapet Warehouse, FEFO Allocation, Recall & Returns)
-router.get('/retail-dispatch/suryapet-stock', getSuryapetStock);
+// Retail Dispatch Inventory Tracking (Factory Warehouse, FEFO Allocation, Recall & Returns)
+router.get('/retail-dispatch/factory-stock', getFactoryWarehouseStock);
+router.get('/retail-dispatch/suryapet-stock', getFactoryWarehouseStock);
 router.get('/retail-dispatch/orders', getRetailOrders);
 router.post('/retail-dispatch/orders', createRetailOrder);
 router.post('/retail-dispatch/orders/:id/pack', packAndAllocateOrder);
@@ -329,6 +336,11 @@ router.post('/retail-dispatch/sync-channels', syncChannelOrders);
 router.get('/retail-dispatch/trace/order/:orderNumber', traceRetailOrder);
 router.get('/retail-dispatch/trace/batch/:batchQuery', traceBatchRecall);
 router.post('/webhooks/orders/:channel', ingestChannelOrderWebhook);
+
+// Structured 4-Layer Inventory Ledger & Factory -> Channel Stock Transfers
+router.post('/inventory/transfer-channel', transferChannelStock);
+router.get('/inventory/movements', getStockMovements);
+router.get('/inventory/structured-summary', getStructuredInventorySummary);
 
 // Equipment Sub-Module
 router.get('/production/equipment', getEquipment);
@@ -412,6 +424,9 @@ router.patch('/catalog/skus/:id', updateSku);
 router.patch('/catalog/skus/:id/channels', updateSkuChannels);
 router.delete('/catalog/skus/:id', deleteSku);
 router.post('/catalog/sync-shopify', syncShopifyCatalog);
+router.post('/catalog/push-shopify', pushAtpToShopify);
+router.post('/catalog/sync-amazon', syncAmazonCatalog);
+router.post('/catalog/sync-all', syncAllChannels);
 router.get('/catalog/channel-status', getChannelStatus);
 router.get('/skus', getSkus);
 router.post('/skus', createSku);

@@ -1,6 +1,51 @@
 import { Request, Response } from 'express';
 import { memoryStore, saveStore } from '../services/storeService';
-import { fetchShopifyCatalogProducts, getShopifyConfigStatus } from '../services/shopifyService';
+import { fetchShopifyCatalogProducts, getShopifyConfigStatus, pushShopifyInventoryLevel } from '../services/shopifyService';
+import {
+  fetchAmazonFbaInventory,
+  getAmazonConfigStatus,
+  IAmazonInventoryRow,
+  parseAmazonInventoryCsv
+} from '../services/amazonService';
+import { computeSkuPoolMetrics, recordStockMovement } from '../services/inventoryLedgerService';
+
+export const autoSyncShopifyAtpForSkus = async (skuIds: string[] = [], reason = 'Auto Sync') => {
+  const status = getShopifyConfigStatus();
+  if (!status.configured) return { pushedCount: 0, skipped: true };
+
+  const targetSet = new Set(skuIds.filter(Boolean));
+  const targets = (memoryStore.skus || []).filter((s: any) =>
+    Boolean(s.shopifyInventoryItemId) && (targetSet.size === 0 || targetSet.has(s._id))
+  );
+  if (targets.length === 0) return { pushedCount: 0, skipped: false };
+
+  let pushedCount = 0;
+  for (const s of targets as any[]) {
+    const pools = computeSkuPoolMetrics(s);
+    const pushRes = await pushShopifyInventoryLevel(s.shopifyInventoryItemId, pools.atpUnits);
+    if (pushRes.pushed) {
+      pushedCount++;
+      if (!s.channelStock) s.channelStock = { factory: pools.factoryOnHand, amazon: 0, shopify: pools.atpUnits };
+      else s.channelStock.shopify = pools.atpUnits;
+      s.currentStock = computeSkuTotal(s);
+      s.lastChannelSyncAt = new Date().toISOString();
+      recordStockMovement({
+        type: 'manual_adjust',
+        skuId: s._id,
+        skuCode: s.skuCode,
+        skuName: s.name,
+        channel: 'Shopify',
+        quantityDelta: pools.atpUnits,
+        unit: 'units',
+        balanceAfter: pools.atpUnits,
+        actor: reason,
+        note: `Auto-pushed ATP (${pools.atpUnits}) to Shopify`
+      });
+    }
+  }
+  if (pushedCount > 0) saveStore('skus');
+  return { pushedCount, skipped: false };
+};
 
 const computeSkuTotal = (sku: any): number => {
   if (sku.channelStock) {
@@ -25,9 +70,13 @@ export const getSkus = async (req: Request, res: Response) => {
         blinkit: Number(s.channelStock?.blinkit) || 0,
         b2b: Number(s.channelStock?.b2b) || 0
       };
+      const pools = computeSkuPoolMetrics({ ...s, channelStock });
       return {
         ...s,
         channelStock,
+        committedUnits: pools.committedUnits,
+        atpUnits: pools.atpUnits,
+        safetyBuffer: pools.safetyBuffer,
         currentStock: s.channelStock ? computeSkuTotal({ channelStock }) : (Number(s.currentStock) || 0)
       };
     });
@@ -54,8 +103,15 @@ export const createSku = async (req: Request, res: Response) => {
       channelStock,
       amazonAsin,
       amazonSku,
+      packagingMaterialId,
+      packagingMaterialName,
+      safetyBuffer,
       platforms
     } = req.body;
+
+    const supplyItem = packagingMaterialId
+      ? (memoryStore.utilityStock || []).find(u => u._id === packagingMaterialId)
+      : undefined;
 
     const rm = Number(rawMaterialCost) || 0;
     const lab = Number(labourCost) || 0;
@@ -96,6 +152,9 @@ export const createSku = async (req: Request, res: Response) => {
       channelStock: initialChannel,
       amazonAsin: amazonAsin || '',
       amazonSku: amazonSku || '',
+      packagingMaterialId: supplyItem?._id || packagingMaterialId || '',
+      packagingMaterialName: supplyItem?.name || packagingMaterialName || '',
+      safetyBuffer: Math.max(0, Number(safetyBuffer) || 0),
       reorderThreshold: 50,
       platforms: platforms || { amazon: true, blinkit: true, d2c: true, b2b: false, instamart: true, zepto: false },
       fssaiLicenseNumber: '13621014000321',
@@ -150,9 +209,66 @@ export const updateSku = async (req: Request, res: Response) => {
     sku.grossMarginPercent = sp > 0 ? parseFloat((((sp - sku.cogs) / sp) * 100).toFixed(2)) : 0;
     sku.status = sku.currentStock <= 0 ? 'out_of_stock' : (sku.currentStock <= (sku.reorderThreshold || 50) ? 'low_stock' : 'active');
 
+    if (req.body.packagingMaterialId !== undefined) {
+      const supplyItem = (memoryStore.utilityStock || []).find(u => u._id === req.body.packagingMaterialId);
+      sku.packagingMaterialId = req.body.packagingMaterialId || '';
+      sku.packagingMaterialName = supplyItem?.name || req.body.packagingMaterialName || '';
+    }
+    if (req.body.safetyBuffer !== undefined) {
+      sku.safetyBuffer = Math.max(0, Number(req.body.safetyBuffer) || 0);
+    }
+
     memoryStore.skus[index] = sku;
     saveStore('skus');
     return res.json(sku);
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const pushAtpToShopify = async (req: Request, res: Response) => {
+  try {
+    const skus = memoryStore.skus || [];
+    let pushedCount = 0;
+    const results: any[] = [];
+
+    for (const s of skus as any[]) {
+      const pools = computeSkuPoolMetrics(s);
+      if (s.shopifyInventoryItemId) {
+        const pushRes = await pushShopifyInventoryLevel(s.shopifyInventoryItemId, pools.atpUnits);
+        if (pushRes.pushed) {
+          pushedCount++;
+          if (!s.channelStock) s.channelStock = { factory: pools.factoryOnHand, amazon: 0, shopify: pools.atpUnits };
+          else s.channelStock.shopify = pools.atpUnits;
+          s.currentStock = computeSkuTotal(s);
+          s.lastChannelSyncAt = new Date().toISOString();
+          recordStockMovement({
+            type: 'manual_adjust',
+            skuId: s._id,
+            skuCode: s.skuCode,
+            skuName: s.name,
+            channel: 'Shopify',
+            quantityDelta: pools.atpUnits,
+            unit: 'units',
+            balanceAfter: pools.atpUnits,
+            actor: 'Admin Sync',
+            note: `Pushed ATP (${pools.atpUnits}) to Shopify`
+          });
+        }
+        results.push({ skuCode: s.skuCode, atp: pools.atpUnits, ...pushRes });
+      }
+    }
+
+    if (pushedCount > 0) saveStore('skus');
+    return res.json({
+      success: true,
+      pushedCount,
+      configured: getShopifyConfigStatus().configured,
+      message: pushedCount > 0
+        ? `Pushed live ATP counts for ${pushedCount} SKU(s) to Shopify.`
+        : 'Shopify Admin API token / inventoryItemId required for live push. Local ATP pools are up to date.',
+      results
+    });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
@@ -320,10 +436,7 @@ export const syncShopifyCatalog = async (req: Request, res: Response) => {
 export const getChannelStatus = async (req: Request, res: Response) => {
   try {
     const shopify = getShopifyConfigStatus();
-    const amazonConfigured = Boolean(
-      process.env.AMAZON_SP_CLIENT_ID &&
-      process.env.AMAZON_SP_REFRESH_TOKEN
-    );
+    const amazon = getAmazonConfigStatus();
 
     const skus = memoryStore.skus || [];
     const totals = skus.reduce(
@@ -342,13 +455,190 @@ export const getChannelStatus = async (req: Request, res: Response) => {
 
     return res.json({
       shopify,
-      amazon: {
-        configured: amazonConfigured,
-        message: amazonConfigured
-          ? 'Connected to Amazon SP-API Inventory'
-          : 'Amazon SP-API keys not configured — use Edit Channels / CSV or ASIN mapping to track Amazon FBA & Seller Central inventory.'
-      },
+      amazon,
       totals
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+function applyAmazonRowsToCatalog(rows: IAmazonInventoryRow[], actor = 'Amazon Sync') {
+  const skus = memoryStore.skus || [];
+  let matchedCount = 0;
+  let updatedCount = 0;
+  const unmatchedRows: IAmazonInventoryRow[] = [];
+
+  for (const row of rows) {
+    const sellerSkuLower = (row.sellerSku || '').trim().toLowerCase();
+    const asinLower = (row.asin || '').trim().toLowerCase();
+    const titleLower = (row.productName || '').trim().toLowerCase();
+
+    const match = skus.find((s: any) => {
+      if (asinLower && s.amazonAsin && s.amazonAsin.toLowerCase() === asinLower) return true;
+      if (sellerSkuLower && s.amazonSku && s.amazonSku.toLowerCase() === sellerSkuLower) return true;
+      if (sellerSkuLower && s.skuCode && s.skuCode.toLowerCase() === sellerSkuLower) return true;
+      if (titleLower && s.name && s.name.toLowerCase() === titleLower) return true;
+      return false;
+    }) as any;
+
+    if (!match) {
+      unmatchedRows.push(row);
+      continue;
+    }
+
+    matchedCount++;
+    const prevCh = match.channelStock || { factory: Number(match.currentStock) || 0, amazon: 0, shopify: 0 };
+    const prevAmazon = Number(prevCh.amazon) || 0;
+    const newAmazon = Math.max(0, Math.round(Number(row.fulfillableQty) || 0));
+
+    match.channelStock = {
+      ...prevCh,
+      amazon: newAmazon
+    };
+    if (row.asin && !match.amazonAsin) match.amazonAsin = row.asin;
+    if (row.sellerSku && !match.amazonSku) match.amazonSku = row.sellerSku;
+    match.currentStock = computeSkuTotal(match);
+    match.lastChannelSyncAt = new Date().toISOString();
+    match.status = match.currentStock <= 0 ? 'out_of_stock' : (match.currentStock <= (match.reorderThreshold || 50) ? 'low_stock' : 'active');
+    if (match.platforms) match.platforms.amazon = true;
+
+    const delta = newAmazon - prevAmazon;
+    if (delta !== 0) {
+      updatedCount++;
+      recordStockMovement({
+        type: 'manual_adjust',
+        skuId: match._id,
+        skuCode: match.skuCode,
+        skuName: match.name,
+        channel: 'Amazon FBA',
+        quantityDelta: delta,
+        unit: 'units',
+        balanceAfter: newAmazon,
+        actor,
+        note: `Synced Amazon FBA stock: ${prevAmazon} -> ${newAmazon} units (${row.asin || row.sellerSku})`
+      });
+    }
+  }
+
+  if (matchedCount > 0) saveStore('skus');
+  return { matchedCount, updatedCount, unmatchedRows };
+}
+
+export const syncAmazonCatalog = async (req: Request, res: Response) => {
+  try {
+    const { csvText, rows: bodyRows } = req.body || {};
+
+    let rows: IAmazonInventoryRow[] = [];
+    let mode: 'sp_api' | 'csv_import' | 'json_import' = 'sp_api';
+
+    if (typeof csvText === 'string' && csvText.trim()) {
+      rows = parseAmazonInventoryCsv(csvText);
+      mode = 'csv_import';
+      if (rows.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'No valid rows found in CSV/TSV. Ensure columns include seller-sku/sku, asin, and afn-fulfillable-quantity/quantity.'
+        });
+      }
+    } else if (Array.isArray(bodyRows) && bodyRows.length > 0) {
+      rows = bodyRows.map((r: any) => ({
+        sellerSku: String(r.sellerSku || r.sku || '').trim(),
+        asin: String(r.asin || '').trim(),
+        productName: r.productName ? String(r.productName) : undefined,
+        fulfillableQty: Math.max(0, Math.round(Number(r.fulfillableQty ?? r.quantity ?? 0) || 0))
+      }));
+      mode = 'json_import';
+    } else {
+      const apiRes = await fetchAmazonFbaInventory();
+      if (!apiRes.success) {
+        return res.json({
+          success: false,
+          mode: 'sp_api',
+          configured: getAmazonConfigStatus().configured,
+          matchedCount: 0,
+          updatedCount: 0,
+          message: apiRes.message
+        });
+      }
+      rows = apiRes.rows;
+    }
+
+    const applied = applyAmazonRowsToCatalog(rows, mode === 'sp_api' ? 'Amazon SP-API' : 'Amazon CSV Import');
+    return res.json({
+      success: true,
+      mode,
+      totalRows: rows.length,
+      matchedCount: applied.matchedCount,
+      updatedCount: applied.updatedCount,
+      unmatchedCount: applied.unmatchedRows.length,
+      unmatchedRows: applied.unmatchedRows.slice(0, 20),
+      message: `Amazon (${mode === 'sp_api' ? 'SP-API' : 'CSV'}) matched ${applied.matchedCount}/${rows.length} row(s), updated ${applied.updatedCount} SKU(s).`
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const syncAllChannels = async (req: Request, res: Response) => {
+  try {
+    // 1. Pull latest Shopify products/variants
+    const shopifyPull = await fetchShopifyCatalogProducts();
+    const skus = memoryStore.skus || [];
+    let shopifyUpdated = 0;
+
+    if (shopifyPull.success) {
+      for (const item of shopifyPull.products) {
+        const titleNorm = `${item.title}${item.variantTitle ? ` - ${item.variantTitle}` : ''}`.toLowerCase();
+        const match = skus.find((s: any) =>
+          (item.variantId && s.shopifyVariantId === item.variantId) ||
+          (item.skuCode && s.skuCode?.toLowerCase() === item.skuCode.toLowerCase()) ||
+          s.name?.toLowerCase() === titleNorm ||
+          s.name?.toLowerCase() === item.title.toLowerCase()
+        ) as any;
+        if (match) {
+          match.shopifyProductId = item.productId;
+          match.shopifyVariantId = item.variantId;
+          match.shopifyInventoryItemId = item.inventoryItemId || match.shopifyInventoryItemId;
+          match.shopifyAvailable = item.available;
+          if (typeof item.inventoryQuantity === 'number') {
+            if (!match.channelStock) match.channelStock = { factory: Number(match.currentStock) || 0, amazon: 0, shopify: 0 };
+            match.channelStock.shopify = item.inventoryQuantity;
+            match.currentStock = computeSkuTotal(match);
+          }
+          shopifyUpdated++;
+        }
+      }
+      if (shopifyUpdated > 0) saveStore('skus');
+    }
+
+    // 2. Push Factory ATP to Shopify (when Admin token is configured)
+    const shopifyPush = await autoSyncShopifyAtpForSkus([], 'Unified Channel Sync');
+
+    // 3. Pull Amazon FBA via SP-API (when configured)
+    const amazonStatus = getAmazonConfigStatus();
+    let amazonResult: any = { configured: amazonStatus.configured, matchedCount: 0, updatedCount: 0, message: amazonStatus.message };
+    if (amazonStatus.configured) {
+      const apiRes = await fetchAmazonFbaInventory();
+      if (apiRes.success) {
+        const applied = applyAmazonRowsToCatalog(apiRes.rows, 'Amazon SP-API');
+        amazonResult = { configured: true, success: true, ...applied, message: apiRes.message };
+      } else {
+        amazonResult = { configured: true, success: false, message: apiRes.message };
+      }
+    }
+
+    return res.json({
+      success: true,
+      shopify: {
+        configured: getShopifyConfigStatus().configured,
+        pulledProducts: shopifyPull.products.length,
+        updatedSkus: shopifyUpdated,
+        pushedAtpCount: shopifyPush.pushedCount,
+        message: shopifyPull.message
+      },
+      amazon: amazonResult,
+      message: `Unified Sync: Shopify pulled ${shopifyPull.products.length} products (${shopifyPush.pushedCount} ATP pushed); Amazon ${amazonResult.configured ? `${amazonResult.matchedCount || 0} matched` : 'awaiting SP-API / CSV'}.`
     });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });

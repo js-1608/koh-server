@@ -96,8 +96,28 @@ export interface IStoreReceipt {
   landedCostTotal: number;
   landedCostPerKg: number;
   paymentStatus: 'unpaid' | 'partial' | 'paid';
-  status: 'received' | 'sorted' | 'in_batch' | 'dispatched';
+  status: 'received' | 'partially_sorted' | 'sorted' | 'in_batch' | 'dispatched';
   batchCode?: string;
+  batchCodes?: string[];
+  usedRawKg?: number;
+  remainingRawKg?: number;
+  sortingRuns?: Array<{
+    runId: string;
+    runNumber: number;
+    batchId: string;
+    batchCode: string;
+    date: string;
+    shift?: string;
+    startWeightKg: number;
+    availableBeforeKg: number;
+    usedWeightKg: number;
+    sortedOutputKg: number;
+    rejectionWeightKg: number;
+    rejectionRatePercent: number;
+    leftWeightKg: number;
+    sortedBy?: string;
+    notes?: string;
+  }>;
   cycleId?: string;
   sourceType?: 'farmer' | 'partner';
   partnerId?: string;
@@ -134,10 +154,14 @@ export interface IStoreBatch {
   rmIds: string[];
   currentStage: 'receiving' | 'sorting' | 'dehydration' | 'powdering' | 'packing' | 'dispatch' | 'completed';
   sorting: {
+    startWeightKg?: number;
+    availableBeforeKg?: number;
     rawWeightKg: number;
     sortedWeightKg: number;
     rejectionWeightKg: number;
     rejectionRatePercent: number;
+    leftWeightKg?: number;
+    shift?: string;
     sortedAt?: Date;
     sortedBy?: string;
     notes?: string;
@@ -148,6 +172,9 @@ export interface IStoreBatch {
     tempC: number;
     fanSpeed: string;
     preProcessSteps: string[];
+    startWeightKg?: number;
+    totalUsedKg?: number;
+    remainingToDryKg?: number;
     preDryWeightKg: number;
     postDryWeightKg: number;
     yieldPercent: number;
@@ -160,6 +187,26 @@ export interface IStoreBatch {
     completedAt?: Date;
     operator?: string;
     notes?: string;
+    runs?: Array<{
+      runId: string;
+      runNumber: number;
+      dryerId: string;
+      shift: string;
+      dehydrationDate: string;
+      startTime: string;
+      endTime: string;
+      tempC: number;
+      fanSpeed: string;
+      preProcessSteps: string[];
+      batchStartWeightKg: number;
+      availableBeforeKg: number;
+      usedWeightKg: number;
+      postDryWeightKg: number;
+      leftWeightKg: number;
+      yieldPercent: number;
+      labourCost: number;
+      recordedAt: string;
+    }>;
   };
   powdering: {
     isPowdered: boolean;
@@ -341,6 +388,33 @@ export interface IStoreRetailOrder {
   updatedAt?: Date | string;
 }
 
+export interface IStoreStockMovement {
+  _id: string;
+  type:
+    | 'packed_from_factory'
+    | 'powder_deducted'
+    | 'supply_deducted'
+    | 'order_packed_fefo'
+    | 'transfer_to_fba'
+    | 'transfer_to_quickcom'
+    | 'return_good'
+    | 'return_damaged'
+    | 'manual_adjust';
+  skuId?: string;
+  skuCode?: string;
+  skuName?: string;
+  batchCode?: string;
+  outputId?: string;
+  orderNumber?: string;
+  channel?: string;
+  quantityDelta: number;
+  unit: 'units' | 'kg' | 'pcs';
+  balanceAfter?: number;
+  actor: string;
+  note: string;
+  timestamp: string;
+}
+
 export interface IStoreSKU {
   _id: string;
   skuCode: string;
@@ -363,6 +437,9 @@ export interface IStoreSKU {
     blinkit?: number;
     b2b?: number;
   };
+  packagingMaterialId?: string;
+  packagingMaterialName?: string;
+  safetyBuffer?: number;
   amazonAsin?: string;
   amazonSku?: string;
   shopifyProductId?: string;
@@ -1237,6 +1314,7 @@ export interface IMemoryStore {
   paidAds: IStorePaidAd[];
   packages: IStorePackage[];
   retailOrders: IStoreRetailOrder[];
+  stockMovements: IStoreStockMovement[];
   planningScenarios?: any[];
   demandPlans?: any[];
   channelCustomStats?: {
@@ -1367,6 +1445,7 @@ export const memoryStore: IMemoryStore = {
   collabs: [],
   packages: [],
   retailOrders: [],
+  stockMovements: [],
   planningScenarios: [],
   demandPlans: []
 };

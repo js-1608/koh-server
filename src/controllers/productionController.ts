@@ -3,6 +3,26 @@ import { memoryStore, saveStore } from '../services/storeService';
 import { RawMaterialReceipt } from '../models/RawMaterialReceipt';
 import { ProductionBatch } from '../models/ProductionBatch';
 import { reconcileAllCropsAndFarmers, syncGuidelineToMaster } from '../services/cropSyncService';
+import { deductPackagingSupplyForSku, recordStockMovement } from '../services/inventoryLedgerService';
+import { autoSyncShopifyAtpForSkus } from './catalogController';
+
+const getReceiptRemainingRawKg = (rec: any): number => {
+  if (!rec) return 0;
+  if (typeof rec.remainingRawKg === 'number' && !isNaN(rec.remainingRawKg)) {
+    return Math.max(0, rec.remainingRawKg);
+  }
+  if (rec.batchCode || rec.status === 'in_batch' || rec.status === 'sorted') return 0;
+  return Math.max(0, Number(rec.initialWeightKg) || 0);
+};
+
+const getBatchRemainingDehydrationKg = (batch: any): number => {
+  if (!batch) return 0;
+  if (typeof batch.dehydration?.remainingToDryKg === 'number' && !isNaN(batch.dehydration.remainingToDryKg)) {
+    return Math.max(0, batch.dehydration.remainingToDryKg);
+  }
+  if (batch.currentStage !== 'dehydration') return 0;
+  return Math.max(0, Number(batch.sorting?.sortedWeightKg || batch.totalRawKg || 0));
+};
 
 export const getProductionStats = async (req: Request, res: Response) => {
   try {
@@ -16,9 +36,9 @@ export const getProductionStats = async (req: Request, res: Response) => {
       batches = batches.filter(b => b.produce.toLowerCase().includes(produceFilter.toLowerCase()));
     }
 
-    const awaitingSorting = receipts.filter(r => r.status === 'received' && !r.batchCode).length;
+    const awaitingSorting = receipts.filter(r => getReceiptRemainingRawKg(r) > 0.1).length;
     const dehydrationOpen = batches.filter(b => b.currentStage === 'dehydration' && b.status === 'active' && !b.dispatch?.dispatched).length;
-    const awaitingPowdering = batches.filter(b => (b.currentStage === 'powdering' || (b.dehydration?.postDryWeightKg && b.dehydration.postDryWeightKg > 0)) && !b.powdering?.isPowdered && b.status === 'active').length;
+    const awaitingPowdering = batches.filter(b => (b.currentStage === 'powdering' || (getBatchRemainingDehydrationKg(b) <= 0.1 && b.dehydration?.postDryWeightKg && b.dehydration.postDryWeightKg > 0)) && !b.powdering?.isPowdered && b.status === 'active').length;
     const readyToPack = batches.filter(b => (b.powdering?.isPowdered === true && (b.powdering?.powderedWeightKg || b.totalFinishedKg || 0) > 0) && (!b.packing?.totalPacksProduced || b.packing.totalPacksProduced === 0) && b.status === 'active').length;
     const awaitingDispatch = batches.filter(b => (b.currentStage === 'dispatch' || (b.packing?.totalPacksProduced > 0 && b.powdering?.isPowdered)) && b.dispatch?.status !== 'delivered' && !b.dispatch?.dispatched && b.currentStage !== 'completed').length;
 
@@ -89,6 +109,10 @@ export const createReceipt = async (req: Request, res: Response) => {
       landedCostPerKg,
       paymentStatus: 'unpaid' as const,
       status: 'received' as const,
+      usedRawKg: 0,
+      remainingRawKg: weight,
+      batchCodes: [] as string[],
+      sortingRuns: [] as any[],
       cycleId: cycleId || undefined,
       sourceType: sourceType || 'farmer',
       partnerId: partnerId || undefined,
@@ -334,19 +358,44 @@ export const createBatch = async (req: Request, res: Response) => {
     const countToday = memoryStore.batches.length + 1;
     const batchCode = (req.body.batchCode || '').trim() || `BC-${todayStr}-${String(countToday).padStart(2, '0')}`;
 
-    // Sum weights from linked RM receipts
+    // Sum weights from linked RM receipts (supports partial multi-shift sorting via rawUsedKg)
+    const requestedRawUsed = req.body.rawUsedKg !== undefined ? Number(req.body.rawUsedKg) : undefined;
     let totalRawKg = Number(req.body.totalRawKg) || 0;
+    let receiptStartWeightKg = 0;
+    let receiptAvailableBeforeKg = 0;
     let firstRec: any = null;
     const selectedRmIds = Array.isArray(rmIds) ? rmIds : (rmIds ? [rmIds] : []);
-    selectedRmIds.forEach(rmId => {
+
+    for (const rmId of selectedRmIds) {
       const rec = memoryStore.receipts.find(r => r.rmId === rmId || r._id === rmId);
-      if (rec) {
-        if (!firstRec) firstRec = rec;
-        totalRawKg += rec.initialWeightKg;
-        rec.status = 'in_batch';
-        rec.batchCode = batchCode;
+      if (!rec) continue;
+      if (!firstRec) firstRec = rec;
+      const availBefore = getReceiptRemainingRawKg(rec);
+      const useKg = requestedRawUsed !== undefined && selectedRmIds.length === 1
+        ? Math.max(0, requestedRawUsed)
+        : availBefore;
+
+      if (useKg <= 0) {
+        return res.status(400).json({ error: `Raw intake ${rec.rmId} has 0 kg left to sort.` });
       }
-    });
+      if (useKg > availBefore + 0.05) {
+        return res.status(400).json({
+          error: `Requested ${useKg} kg exceeds remaining unsorted balance (${availBefore.toFixed(2)} kg) on ${rec.rmId}.`
+        });
+      }
+
+      receiptStartWeightKg += Number(rec.initialWeightKg) || 0;
+      receiptAvailableBeforeKg += availBefore;
+      totalRawKg += useKg;
+
+      const prevUsed = Number(rec.usedRawKg) || 0;
+      rec.usedRawKg = parseFloat((prevUsed + useKg).toFixed(2));
+      rec.remainingRawKg = Math.max(0, parseFloat(((Number(rec.initialWeightKg) || 0) - rec.usedRawKg).toFixed(2)));
+      rec.batchCodes = Array.from(new Set([...(rec.batchCodes || (rec.batchCode ? [rec.batchCode] : [])), batchCode]));
+      if (!rec.batchCode) rec.batchCode = batchCode;
+      rec.status = rec.remainingRawKg <= 0.1 ? 'in_batch' : 'partially_sorted';
+    }
+    if (selectedRmIds.length > 0) saveStore('receipts');
 
     const farmerId = req.body.farmerId || firstRec?.farmerId || 'FMR-001';
     const farmerName = req.body.farmerName || firstRec?.farmerName || 'Ramesh Kumar';
@@ -365,10 +414,14 @@ export const createBatch = async (req: Request, res: Response) => {
       rmIds: selectedRmIds,
       currentStage: (req.body.currentStage || 'sorting') as any,
       sorting: {
+        startWeightKg: receiptStartWeightKg || totalRawKg,
+        availableBeforeKg: receiptAvailableBeforeKg || totalRawKg,
         rawWeightKg: totalRawKg,
         sortedWeightKg: req.body.sorting?.sortedWeightKg || totalRawKg,
         rejectionWeightKg: req.body.sorting?.rejectionWeightKg || 0,
         rejectionRatePercent: req.body.sorting?.rejectionRatePercent || 0,
+        leftWeightKg: firstRec ? getReceiptRemainingRawKg(firstRec) : 0,
+        shift: req.body.shift || 'Morning (6am-2pm)',
         notes: notes || req.body.sorting?.notes || ''
       },
       dehydration: {
@@ -377,11 +430,15 @@ export const createBatch = async (req: Request, res: Response) => {
         tempC: req.body.dehydration?.tempC || 58,
         fanSpeed: req.body.dehydration?.fanSpeed || 'Level 4 (High)',
         preProcessSteps: req.body.dehydration?.preProcessSteps || ['Washing', 'Slicing 4mm'],
+        startWeightKg: req.body.sorting?.sortedWeightKg || totalRawKg,
+        totalUsedKg: 0,
+        remainingToDryKg: req.body.sorting?.sortedWeightKg || totalRawKg,
         preDryWeightKg: req.body.dehydration?.preDryWeightKg || totalRawKg,
         postDryWeightKg: req.body.dehydration?.postDryWeightKg || 0,
         yieldPercent: req.body.dehydration?.yieldPercent || 0,
         labourCost: req.body.dehydration?.labourCost || 0,
-        utilityCost: req.body.dehydration?.utilityCost || 0
+        utilityCost: req.body.dehydration?.utilityCost || 0,
+        runs: [] as any[]
       },
       powdering: {
         isPowdered: req.body.powdering?.isPowdered || false,
@@ -436,22 +493,73 @@ export const updateBatchStage = async (req: Request, res: Response) => {
     if (stage === 'sorting' && stageData) {
       const raw = Number(stageData.rawWeightKg || batch.sorting.rawWeightKg || batch.totalRawKg);
       const sorted = Number(stageData.sortedWeightKg) || 0;
-      const rejection = raw - sorted;
+      const rejection = Math.max(0, parseFloat((raw - sorted).toFixed(2)));
       const rejectionPct = raw > 0 ? parseFloat(((rejection / raw) * 100).toFixed(2)) : 0;
+      const shiftLabel = stageData.shift || batch.sorting.shift || 'Morning (6am-2pm)';
+
+      const linkedRec = Array.isArray(batch.rmIds) && batch.rmIds.length > 0
+        ? memoryStore.receipts.find(r => r.rmId === batch.rmIds[0] || r._id === batch.rmIds[0])
+        : undefined;
+
+      const startWeightKg = Number(stageData.startWeightKg || batch.sorting.startWeightKg || linkedRec?.initialWeightKg || raw);
+      const availableBeforeKg = Number(stageData.availableBeforeKg || batch.sorting.availableBeforeKg || raw);
+      const leftWeightKg = linkedRec
+        ? getReceiptRemainingRawKg(linkedRec)
+        : Math.max(0, Number(stageData.leftWeightKg ?? batch.sorting.leftWeightKg ?? 0));
 
       batch.sorting = {
         ...batch.sorting,
         ...stageData,
+        startWeightKg,
+        availableBeforeKg,
         rawWeightKg: raw,
         sortedWeightKg: sorted,
         rejectionWeightKg: rejection,
         rejectionRatePercent: rejectionPct,
+        leftWeightKg,
+        shift: shiftLabel,
         sortedAt: new Date()
       };
+      batch.dehydration.startWeightKg = sorted;
+      batch.dehydration.totalUsedKg = 0;
+      batch.dehydration.remainingToDryKg = sorted;
       batch.dehydration.preDryWeightKg = sorted;
       if (moveToNextStage) batch.currentStage = 'dehydration';
+
+      if (linkedRec) {
+        if (!linkedRec.sortingRuns) linkedRec.sortingRuns = [];
+        linkedRec.sortingRuns.unshift({
+          runId: `SR-${Date.now()}`,
+          runNumber: linkedRec.sortingRuns.length + 1,
+          batchId: batch._id,
+          batchCode: batch.batchCode,
+          date: new Date().toISOString(),
+          shift: shiftLabel,
+          startWeightKg,
+          availableBeforeKg,
+          usedWeightKg: raw,
+          sortedOutputKg: sorted,
+          rejectionWeightKg: rejection,
+          rejectionRatePercent: rejectionPct,
+          leftWeightKg,
+          sortedBy: stageData.sortedBy || 'Supervisor',
+          notes: stageData.notes || ''
+        });
+        saveStore('receipts');
+      }
+      saveStore('batches');
     } else if (stage === 'dehydration' && stageData) {
-      const preDry = Number(stageData.preDryWeightKg || batch.dehydration.preDryWeightKg);
+      const sortedTotalKg = Number(batch.dehydration?.startWeightKg || batch.sorting?.sortedWeightKg || batch.totalRawKg || 0);
+      const usedBeforeKg = Number(batch.dehydration?.totalUsedKg || 0);
+      const availBeforeKg = Math.max(0, parseFloat((sortedTotalKg - usedBeforeKg).toFixed(2)));
+      const preDry = Number(stageData.preDryWeightKg || availBeforeKg || batch.dehydration.preDryWeightKg);
+
+      if (usedBeforeKg > 0 && preDry > availBeforeKg + 0.05) {
+        return res.status(400).json({
+          error: `Loaded weight (${preDry} kg) exceeds left sorted weight (${availBeforeKg.toFixed(2)} kg) for ${batch.batchCode}.`
+        });
+      }
+
       const postDry = Number(stageData.postDryWeightKg) || 0;
       const yieldPct = preDry > 0 ? parseFloat(((postDry / preDry) * 100).toFixed(2)) : 0;
       const dehydrationDate = stageData.dehydrationDate || new Date().toISOString().slice(0, 10);
@@ -464,23 +572,65 @@ export const updateBatchStage = async (req: Request, res: Response) => {
         ? new Date(stageData.completedAt)
         : (endTime ? new Date(`${dehydrationDate}T${endTime}`) : new Date());
 
+      const existingRuns = Array.isArray(batch.dehydration?.runs) ? [...batch.dehydration.runs] : [];
+      const newTotalUsedKg = parseFloat((usedBeforeKg + preDry).toFixed(2));
+      const leftWeightKg = Math.max(0, parseFloat((sortedTotalKg - newTotalUsedKg).toFixed(2)));
+      const prevTotalDried = existingRuns.length > 0 ? (Number(batch.dehydration?.postDryWeightKg) || 0) : 0;
+      const cumulativePostDry = parseFloat((prevTotalDried + postDry).toFixed(2));
+      const totalLabourCost = existingRuns.length > 0
+        ? (Number(batch.dehydration?.labourCost) || 0) + (Number(stageData.labourCost) || 0)
+        : (Number(stageData.labourCost) || 0);
+
+      const newRun = {
+        runId: `DR-${Date.now()}`,
+        runNumber: existingRuns.length + 1,
+        dryerId: stageData.dryerId || batch.dehydration?.dryerId || 'Dryer A1',
+        shift: stageData.shift || batch.dehydration?.shift || 'Morning (6am-2pm)',
+        dehydrationDate,
+        startTime,
+        endTime,
+        tempC: Number(stageData.tempC || batch.dehydration?.tempC || 58),
+        fanSpeed: stageData.fanSpeed || batch.dehydration?.fanSpeed || 'Level 4 (High)',
+        preProcessSteps: Array.isArray(stageData.preProcessSteps) ? stageData.preProcessSteps : (batch.dehydration?.preProcessSteps || []),
+        batchStartWeightKg: sortedTotalKg || preDry,
+        availableBeforeKg: availBeforeKg || preDry,
+        usedWeightKg: preDry,
+        postDryWeightKg: postDry,
+        leftWeightKg,
+        yieldPercent: yieldPct,
+        labourCost: Number(stageData.labourCost) || 0,
+        recordedAt: new Date().toISOString()
+      };
+      existingRuns.unshift(newRun);
+
+      const totalYieldPct = newTotalUsedKg > 0 ? parseFloat(((cumulativePostDry / newTotalUsedKg) * 100).toFixed(2)) : yieldPct;
+
       batch.dehydration = {
         ...batch.dehydration,
         ...stageData,
-        preDryWeightKg: preDry,
-        postDryWeightKg: postDry,
-        yieldPercent: yieldPct,
-        labourCost: Number(stageData.labourCost) || 0,
+        startWeightKg: sortedTotalKg || preDry,
+        totalUsedKg: newTotalUsedKg,
+        remainingToDryKg: leftWeightKg,
+        preDryWeightKg: newTotalUsedKg,
+        postDryWeightKg: cumulativePostDry,
+        yieldPercent: totalYieldPct,
+        labourCost: totalLabourCost,
         dehydrationDate,
         startTime,
         endTime,
         startedAt: parsedStartedAt && !isNaN(new Date(parsedStartedAt).getTime()) ? parsedStartedAt : batch.dehydration?.startedAt,
-        completedAt: parsedCompletedAt && !isNaN(new Date(parsedCompletedAt).getTime()) ? parsedCompletedAt : new Date()
+        completedAt: parsedCompletedAt && !isNaN(new Date(parsedCompletedAt).getTime()) ? parsedCompletedAt : new Date(),
+        runs: existingRuns
       };
-      batch.totalFinishedKg = postDry;
-      batch.remainingKg = postDry;
-      batch.powdering.preSievedWeightKg = postDry;
-      if (moveToNextStage) batch.currentStage = 'powdering';
+      batch.totalFinishedKg = cumulativePostDry;
+      batch.remainingKg = cumulativePostDry;
+      batch.powdering.preSievedWeightKg = cumulativePostDry;
+      if (moveToNextStage && (leftWeightKg <= 0.1 || Boolean(stageData.forceCloseToNextStage))) {
+        batch.currentStage = 'powdering';
+      } else {
+        batch.currentStage = 'dehydration';
+      }
+      saveStore('batches');
     } else if (stage === 'powdering' && stageData) {
       const isPowdered = stageData.isPowdered !== false;
       const preSieved = Number(stageData.preSievedWeightKg || batch.powdering.preSievedWeightKg);
@@ -562,15 +712,43 @@ export const updateBatchStage = async (req: Request, res: Response) => {
           remainingKg: newRemaining
         }],
         dispatch: { destination: 'Pending Stage 6 Dispatch', status: 'pending_qc' },
-        warehouse: 'Suryapet',
+        warehouse: 'Factory Warehouse',
         availableUnits: totalPacks,
         allocatedUnits: 0,
         returnedGoodUnits: 0,
         damagedUnits: 0,
         createdAt: new Date()
       });
+      deductPackagingSupplyForSku(syncedSku, totalPacks, outputId, stageData.packedBy || 'Packing Crew A');
+      recordStockMovement({
+        type: 'powder_deducted',
+        skuId: syncedSku._id,
+        skuCode: syncedSku.skuCode,
+        skuName: batch.produce,
+        batchCode: batch.batchCode,
+        outputId,
+        quantityDelta: -kgToPack,
+        unit: 'kg',
+        balanceAfter: newRemaining,
+        actor: stageData.packedBy || 'Packing Crew A',
+        note: `Deducted ${kgToPack} kg from ${batch.batchCode} to pack ${totalPacks} × ${sizeStr}`
+      });
+      recordStockMovement({
+        type: 'packed_from_factory',
+        skuId: syncedSku._id,
+        skuCode: syncedSku.skuCode,
+        skuName: syncedSku.name,
+        batchCode: batch.batchCode,
+        outputId,
+        quantityDelta: totalPacks,
+        unit: 'units',
+        balanceAfter: syncedSku.currentStock,
+        actor: stageData.packedBy || 'Packing Crew A',
+        note: `Packed +${totalPacks} units into Factory Warehouse batch lot ${outputId}`
+      });
       saveStore('packages');
       saveStore('skus');
+      void autoSyncShopifyAtpForSkus([syncedSku._id], 'Stage 5 Packing').catch(() => undefined);
     } else if (stage === 'dispatch' && stageData) {
       const chosenChannel = stageData.channel || batch.dispatch?.channel || batch.packing?.channel || 'B2C (Retail / D2C)';
       const chosenDestination = stageData.destination || batch.dispatch?.destination || 'D2C Central Fulfillment Center (Shiprocket Hub)';
@@ -2653,7 +2831,7 @@ export const createPackage = async (req: Request, res: Response) => {
         invoiceNo: `INV-KOH-${todayStr}-${String(countToday).padStart(3, '0')}`
       },
       notes: req.body.notes || (sourceBatchesList.length > 1 ? `Multi-powder blend: ${sourceBatchesList.map(s => `${s.batchCode} (${s.quantityUsedKg}kg)`).join(', ')}` : `Single batch output from ${sourceBatchesList[0]?.batchCode}`),
-      warehouse: 'Suryapet',
+      warehouse: 'Factory Warehouse',
       availableUnits: packsCount,
       allocatedUnits: 0,
       returnedGoodUnits: 0,
@@ -2663,6 +2841,34 @@ export const createPackage = async (req: Request, res: Response) => {
 
     if (!memoryStore.packages) memoryStore.packages = [];
     memoryStore.packages.unshift(newPackage);
+
+    deductPackagingSupplyForSku(syncedSku, packsCount, outputId, packedBy || 'Packing Crew A');
+    recordStockMovement({
+      type: 'powder_deducted',
+      skuId: syncedSku._id,
+      skuCode: syncedSku.skuCode,
+      skuName: produceNames.join(' & '),
+      batchCode: sourceBatchesList.map(s => s.batchCode).join(', '),
+      outputId,
+      quantityDelta: -netPackKg,
+      unit: 'kg',
+      actor: packedBy || 'Packing Crew A',
+      note: `Deducted ${netPackKg} kg factory powder for ${outputId} (${packsCount} packs)`
+    });
+    recordStockMovement({
+      type: 'packed_from_factory',
+      skuId: syncedSku._id,
+      skuCode: syncedSku.skuCode,
+      skuName: syncedSku.name,
+      batchCode: sourceBatchesList.map(s => s.batchCode).join(', '),
+      outputId,
+      quantityDelta: packsCount,
+      unit: 'units',
+      balanceAfter: syncedSku.currentStock,
+      actor: packedBy || 'Packing Crew A',
+      note: `Packed +${packsCount} ${syncedSku.name} into Factory Warehouse lot ${outputId}`
+    });
+    void autoSyncShopifyAtpForSkus([syncedSku._id], 'Stage 5 Packing').catch(() => undefined);
 
     memoryStore.activityLogs.unshift({
       _id: `log_${Date.now()}`,

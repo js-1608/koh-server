@@ -46,6 +46,7 @@ export const DB_COLLECTIONS: (keyof IMemoryStore)[] = [
   'paidAds',
   'packages',
   'retailOrders',
+  'stockMovements',
   'planningScenarios',
   'demandPlans'
 ];

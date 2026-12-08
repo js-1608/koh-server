@@ -7,16 +7,16 @@ import {
   IStoreRetailOrderItem
 } from '../services/storeService';
 import { fetchShopifyRecentOrders, getShopifyConfigStatus } from '../services/shopifyService';
+import {
+  getPackageAvailableUnits,
+  getExpiryMetadata,
+  recordStockMovement,
+  computeSkuPoolMetrics,
+  transferFactoryStockToChannel
+} from '../services/inventoryLedgerService';
+import { autoSyncShopifyAtpForSkus } from './catalogController';
 
-export const getPackageAvailableUnits = (pkg: any): number => {
-  if (!pkg) return 0;
-  if (typeof pkg.availableUnits === 'number' && !isNaN(pkg.availableUnits)) {
-    return Math.max(0, pkg.availableUnits);
-  }
-  const produced = Number(pkg.totalPacksProduced) || 0;
-  const allocated = Number(pkg.allocatedUnits) || 0;
-  return Math.max(0, produced - allocated);
-};
+export { getPackageAvailableUnits };
 
 const normalizeText = (v: string): string =>
   String(v || '')
@@ -38,7 +38,7 @@ const resolvePackageQcStatus = (pkg: any): string => {
   return pkg.dispatch?.status || 'pending_qc';
 };
 
-const findEligibleSuryapetPackagesFEFO = (item: IStoreRetailOrderItem) => {
+const findEligibleFactoryPackagesFEFO = (item: IStoreRetailOrderItem) => {
   const packages = memoryStore.packages || [];
   const skus = memoryStore.skus || [];
   const linkedSku = skus.find(
@@ -56,6 +56,8 @@ const findEligibleSuryapetPackagesFEFO = (item: IStoreRetailOrderItem) => {
 
   const matching = packages.filter((pkg: any) => {
     if (getPackageAvailableUnits(pkg) <= 0) return false;
+    const { expiryStatus } = getExpiryMetadata(pkg.expiryDate);
+    if (expiryStatus === 'expired') return false;
     if (item.skuId && pkg.skuId && pkg.skuId === item.skuId) return true;
     if (linkedSku && pkg.skuId && pkg.skuId === linkedSku._id) return true;
     if (item.skuCode && pkg.skuCode && pkg.skuCode.toLowerCase() === item.skuCode.toLowerCase()) return true;
@@ -116,11 +118,11 @@ export const allocateOrderByFEFO = (order: IStoreRetailOrder, packedBy?: string)
     const qtyNeeded = Math.max(0, Number(item.quantity) || 0);
     if (qtyNeeded <= 0) continue;
 
-    const fefoLots = findEligibleSuryapetPackagesFEFO(item);
+    const fefoLots = findEligibleFactoryPackagesFEFO(item);
     const totalAvail = fefoLots.reduce((sum, p) => sum + getPackageAvailableUnits(p), 0);
     if (totalAvail < qtyNeeded) {
       throw new Error(
-        `Insufficient Suryapet batch stock for "${item.skuName || item.skuCode}": need ${qtyNeeded} units, only ${totalAvail} sellable units available across FEFO batches.`
+        `Insufficient Factory Warehouse batch stock for "${item.skuName || item.skuCode}": need ${qtyNeeded} units, only ${totalAvail} sellable units available across FEFO batches.`
       );
     }
 
@@ -146,7 +148,7 @@ export const allocateOrderByFEFO = (order: IStoreRetailOrder, packedBy?: string)
       const availBefore = getPackageAvailableUnits(pkg);
       pkg.availableUnits = Math.max(0, availBefore - take);
       pkg.allocatedUnits = (Number(pkg.allocatedUnits) || 0) + take;
-      pkg.warehouse = pkg.warehouse || 'Suryapet';
+      pkg.warehouse = pkg.warehouse && pkg.warehouse !== 'Suryapet' ? pkg.warehouse : 'Factory Warehouse';
 
       const sourceBatchCodes: string[] = Array.isArray(pkg.sourceBatches)
         ? pkg.sourceBatches.map((sb: any) => sb.batchCode).filter(Boolean)
@@ -170,6 +172,22 @@ export const allocateOrderByFEFO = (order: IStoreRetailOrder, packedBy?: string)
         qcStatus: resolvePackageQcStatus(pkg),
         allocatedAt: nowIso
       });
+
+      recordStockMovement({
+        type: 'order_packed_fefo',
+        skuId: pkg.skuId || entry.item.skuId,
+        skuCode: pkg.skuCode || entry.item.skuCode || '',
+        skuName: entry.item.skuName || pkg.skuName,
+        batchCode: primaryBatchCode,
+        outputId: pkg.outputId,
+        orderNumber: order.orderNumber,
+        channel: order.channel,
+        quantityDelta: -take,
+        unit: 'units',
+        balanceAfter: pkg.availableUnits,
+        actor: packedBy || 'Factory Dispatch Team',
+        note: `FEFO picked ${take} units from ${primaryBatchCode} (${pkg.outputId}) for ${order.orderNumber}`
+      });
     }
 
     adjustSkuFactoryStockForDispatch(entry.item, -Math.max(0, Number(entry.item.quantity) || 0));
@@ -178,15 +196,20 @@ export const allocateOrderByFEFO = (order: IStoreRetailOrder, packedBy?: string)
   order.batchAllocations = newAllocations;
   order.status = 'packed_ready_to_ship';
   order.packedAt = nowIso;
-  order.packedBy = packedBy || 'Suryapet Dispatch Team';
+  order.packedBy = packedBy || 'Factory Dispatch Team';
   order.updatedAt = nowIso;
+
+  const touchedSkuIds = Array.from(new Set(newAllocations.map(a => a.skuId).filter(Boolean) as string[]));
+  if (touchedSkuIds.length > 0) {
+    void autoSyncShopifyAtpForSkus(touchedSkuIds, 'FEFO Order Pack').catch(() => undefined);
+  }
   return order;
 };
 
 // ==========================================
-// SURYAPET STOCK & FEFO VIEW
+// FACTORY WAREHOUSE STOCK & FEFO VIEW
 // ==========================================
-export const getSuryapetStock = async (req: Request, res: Response) => {
+export const getFactoryWarehouseStock = async (req: Request, res: Response) => {
   try {
     const packages = memoryStore.packages || [];
     const lots = packages
@@ -199,6 +222,7 @@ export const getSuryapetStock = async (req: Request, res: Response) => {
         const sourceBatchCodes = Array.isArray(pkg.sourceBatches)
           ? pkg.sourceBatches.map((sb: any) => sb.batchCode).filter(Boolean)
           : [];
+        const { daysToExpiry, expiryStatus } = getExpiryMetadata(pkg.expiryDate);
 
         return {
           packageId: pkg._id,
@@ -210,9 +234,11 @@ export const getSuryapetStock = async (req: Request, res: Response) => {
           skuCode: pkg.skuCode || '',
           skuName: pkg.skuName,
           skuSize: pkg.skuSize,
-          warehouse: pkg.warehouse || 'Suryapet',
+          warehouse: pkg.warehouse && pkg.warehouse !== 'Suryapet' ? pkg.warehouse : 'Factory Warehouse',
           manufacturedDate: pkg.packedAt || pkg.createdAt,
           expiryDate: pkg.expiryDate,
+          daysToExpiry,
+          expiryStatus,
           qcStatus: resolvePackageQcStatus(pkg),
           totalPacksProduced: totalPacks,
           allocatedUnits,
@@ -224,7 +250,7 @@ export const getSuryapetStock = async (req: Request, res: Response) => {
       .sort((a: any, b: any) => new Date(a.expiryDate || '2099-12-31').getTime() - new Date(b.expiryDate || '2099-12-31').getTime());
 
     return res.json({
-      warehouse: 'Suryapet',
+      warehouse: 'Factory Warehouse',
       totalSellableUnits: lots.reduce((s: number, l: any) => s + l.availableUnits, 0),
       totalAllocatedUnits: lots.reduce((s: number, l: any) => s + l.allocatedUnits, 0),
       totalDamagedUnits: lots.reduce((s: number, l: any) => s + l.damagedUnits, 0),
@@ -321,7 +347,7 @@ export const createRetailOrder = async (req: Request, res: Response) => {
       _id: `rord_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       orderNumber: generatedNo,
       channel,
-      warehouse: 'Suryapet',
+      warehouse: 'Factory Warehouse',
       customerName: String(customerName).trim(),
       customerPhone,
       shippingCity,
@@ -381,7 +407,7 @@ export const packAndAllocateOrder = async (req: Request, res: Response) => {
       title: `FEFO Packed (${order.warehouse}): ${order.orderNumber}`,
       description: `Order ${order.orderNumber} (${order.channel}) packed ready to ship using ${order.batchAllocations.length} FEFO batch lot(s): ${order.batchAllocations.map(a => `${a.batchCode} (${a.unitsAllocated})`).join(', ')}.`,
       entityId: order.orderNumber,
-      userName: packedBy || 'Suryapet Dispatch Desk',
+      userName: packedBy || 'Factory Dispatch Desk',
       timestamp: new Date()
     });
 
@@ -476,11 +502,41 @@ export const processOrderReturn = async (req: Request, res: Response) => {
         { skuId: alloc.skuId, skuCode: alloc.skuCode, skuName: alloc.skuName, quantity: returnQty },
         returnQty
       );
+      recordStockMovement({
+        type: 'return_good',
+        skuId: alloc.skuId,
+        skuCode: alloc.skuCode,
+        skuName: alloc.skuName,
+        batchCode: alloc.batchCode,
+        outputId: alloc.outputId,
+        orderNumber: order.orderNumber,
+        channel: order.channel,
+        quantityDelta: returnQty,
+        unit: 'units',
+        balanceAfter: pkg ? pkg.availableUnits : undefined,
+        actor: processedBy || 'Factory Returns Desk',
+        note: `Good return restocked (+${returnQty}) back into batch ${alloc.batchCode}`
+      });
     } else {
       alloc.returnedDamagedUnits = (alloc.returnedDamagedUnits || 0) + returnQty;
       if (pkg) {
         pkg.damagedUnits = (Number(pkg.damagedUnits) || 0) + returnQty;
       }
+      recordStockMovement({
+        type: 'return_damaged',
+        skuId: alloc.skuId,
+        skuCode: alloc.skuCode,
+        skuName: alloc.skuName,
+        batchCode: alloc.batchCode,
+        outputId: alloc.outputId,
+        orderNumber: order.orderNumber,
+        channel: order.channel,
+        quantityDelta: -returnQty,
+        unit: 'units',
+        balanceAfter: pkg ? pkg.damagedUnits : undefined,
+        actor: processedBy || 'Factory Returns Desk',
+        note: `Damaged return (${returnQty}) quarantined under ${alloc.batchCode} (excluded from sellable)`
+      });
     }
 
     order.returns.unshift({
@@ -495,7 +551,7 @@ export const processOrderReturn = async (req: Request, res: Response) => {
       quantity: returnQty,
       condition,
       reason: reason || (condition === 'good' ? 'Unopened good condition return' : 'Damaged in transit / unresellable'),
-      processedBy: processedBy || 'Suryapet Returns Desk'
+      processedBy: processedBy || 'Factory Returns Desk'
     });
 
     const totalAllocated = order.batchAllocations.reduce((s, a) => s + a.unitsAllocated, 0);
@@ -513,14 +569,17 @@ export const processOrderReturn = async (req: Request, res: Response) => {
       title: `Return (${condition.toUpperCase()}): ${order.orderNumber} -> ${alloc.batchCode}`,
       description:
         condition === 'good'
-          ? `Restocked ${returnQty} good units of ${alloc.skuName} back into original batch ${alloc.batchCode} (${alloc.outputId}) at Suryapet.`
+          ? `Restocked ${returnQty} good units of ${alloc.skuName} back into original batch ${alloc.batchCode} (${alloc.outputId}) at Factory Warehouse.`
           : `Logged ${returnQty} damaged units of ${alloc.skuName} under batch ${alloc.batchCode} (${alloc.outputId}); excluded from sellable stock.`,
       entityId: order.orderNumber,
-      userName: processedBy || 'Suryapet Returns Desk',
+      userName: processedBy || 'Factory Returns Desk',
       timestamp: new Date()
     });
 
     saveStore();
+    if (condition === 'good' && alloc.skuId) {
+      void autoSyncShopifyAtpForSkus([alloc.skuId], 'Good Return Restock').catch(() => undefined);
+    }
     return res.json({ success: true, order, returnedCondition: condition });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -672,7 +731,7 @@ export const syncChannelOrders = async (req: Request, res: Response) => {
           orderNumber: sOrd.orderNumber,
           externalOrderId: sOrd.externalOrderId,
           channel: 'Shopify',
-          warehouse: 'Suryapet',
+          warehouse: 'Factory Warehouse',
           customerName: sOrd.customerName,
           customerPhone: sOrd.customerPhone,
           shippingCity: sOrd.shippingCity,
@@ -793,7 +852,7 @@ export const ingestChannelOrderWebhook = async (req: Request, res: Response) => 
       orderNumber,
       externalOrderId: externalOrderId || orderNumber,
       channel: normalizedChannel,
-      warehouse: 'Suryapet',
+      warehouse: 'Factory Warehouse',
       customerName,
       customerPhone: shipObj.phone || custObj.phone || body.customerPhone || '',
       shippingCity: [shipObj.city || shipObj.City, shipObj.province || shipObj.StateOrRegion].filter(Boolean).join(', '),
@@ -816,7 +875,7 @@ export const ingestChannelOrderWebhook = async (req: Request, res: Response) => 
       try {
         allocateOrderByFEFO(newOrder, `${normalizedChannel} Auto-Fulfillment`);
       } catch (err: any) {
-        // Leave pending if stock short so Suryapet team sees stock shortage clearly
+        // Leave pending if stock short so Factory dispatch team sees stock shortage clearly
         newOrder.notes = `Auto-pack deferred: ${err.message}`;
       }
     }
@@ -857,6 +916,91 @@ export const deleteRetailOrder = async (req: Request, res: Response) => {
 
     saveStore();
     return res.json({ success: true, removed });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const transferChannelStock = async (req: Request, res: Response) => {
+  try {
+    const { skuId, targetChannel = 'amazon', quantity, transferredBy, note } = req.body;
+    const result = transferFactoryStockToChannel({
+      skuId,
+      targetChannel,
+      quantity: Number(quantity) || 0,
+      transferredBy,
+      note
+    });
+    void autoSyncShopifyAtpForSkus([result.sku._id], 'Channel Transfer').catch(() => undefined);
+    return res.json({ success: true, ...result });
+  } catch (error: any) {
+    return res.status(400).json({ error: error.message });
+  }
+};
+
+export const getStockMovements = async (req: Request, res: Response) => {
+  try {
+    const { type, skuCode, limit } = req.query;
+    let list = [...(memoryStore.stockMovements || [])];
+    if (type && type !== 'all') {
+      list = list.filter(m => m.type === type);
+    }
+    if (skuCode) {
+      const q = String(skuCode).toLowerCase();
+      list = list.filter(m => (m.skuCode || '').toLowerCase().includes(q) || (m.skuName || '').toLowerCase().includes(q));
+    }
+    const max = Math.min(200, Number(limit) || 100);
+    return res.json(list.slice(0, max));
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const getStructuredInventorySummary = async (req: Request, res: Response) => {
+  try {
+    const skus = (memoryStore.skus || []).map((s: any) => {
+      const pools = computeSkuPoolMetrics(s);
+      return {
+        _id: s._id,
+        skuCode: s.skuCode,
+        name: s.name,
+        category: s.category,
+        packWeightGm: s.packWeightGm,
+        produceSource: s.produceSource,
+        packagingMaterialId: s.packagingMaterialId || '',
+        packagingMaterialName: s.packagingMaterialName || '',
+        amazonAsin: s.amazonAsin || '',
+        shopifyAvailable: Boolean(s.shopifyAvailable),
+        reorderThreshold: s.reorderThreshold || 50,
+        ...pools
+      };
+    });
+
+    const packages = memoryStore.packages || [];
+    let nearExpiryLots = 0;
+    let expiredLots = 0;
+    packages.forEach((p: any) => {
+      if (getPackageAvailableUnits(p) <= 0) return;
+      const { expiryStatus } = getExpiryMetadata(p.expiryDate);
+      if (expiryStatus === 'expired') expiredLots++;
+      else if (expiryStatus === 'near_expiry') nearExpiryLots++;
+    });
+
+    return res.json({
+      success: true,
+      skus,
+      totals: {
+        factoryOnHand: skus.reduce((sum: number, x: any) => sum + x.factoryOnHand, 0),
+        committedUnits: skus.reduce((sum: number, x: any) => sum + x.committedUnits, 0),
+        atpUnits: skus.reduce((sum: number, x: any) => sum + x.atpUnits, 0),
+        amazonFbaQty: skus.reduce((sum: number, x: any) => sum + x.amazonFbaQty, 0),
+        shopifyQty: skus.reduce((sum: number, x: any) => sum + x.shopifyQty, 0),
+        quickComQty: skus.reduce((sum: number, x: any) => sum + x.quickComQty, 0),
+        nearExpiryLots,
+        expiredLots
+      },
+      recentMovements: (memoryStore.stockMovements || []).slice(0, 50)
+    });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }
