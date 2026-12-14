@@ -55,6 +55,7 @@ const findEligibleFactoryPackagesFEFO = (item: IStoreRetailOrderItem) => {
   const itemNorm = normalizeText(linkedSku?.produceSource || item.skuName || '');
 
   const matching = packages.filter((pkg: any) => {
+    if (pkg.packageFormat === 'bulk_sack') return false;
     if (getPackageAvailableUnits(pkg) <= 0) return false;
     const { expiryStatus } = getExpiryMetadata(pkg.expiryDate);
     if (expiryStatus === 'expired') return false;
@@ -158,6 +159,7 @@ export const allocateOrderByFEFO = (order: IStoreRetailOrder, packedBy?: string)
       newAllocations.push({
         packageId: pkg._id,
         outputId: pkg.outputId,
+        packBatchCode: pkg.packBatchCode || '',
         batchCode: primaryBatchCode,
         sourceBatchCodes: sourceBatchCodes.length > 0 ? sourceBatchCodes : [pkg.outputId],
         lotNumber: pkg.lotNumber || pkg.outputId,
@@ -227,13 +229,18 @@ export const getFactoryWarehouseStock = async (req: Request, res: Response) => {
         return {
           packageId: pkg._id,
           outputId: pkg.outputId,
-          batchCode: sourceBatchCodes[0] || pkg.outputId,
+          packBatchCode: pkg.packBatchCode || '',
+          batchCode: pkg.packBatchCode || sourceBatchCodes[0] || pkg.outputId,
           sourceBatchCodes,
           lotNumber: pkg.lotNumber,
           skuId: pkg.skuId,
           skuCode: pkg.skuCode || '',
           skuName: pkg.skuName,
           skuSize: pkg.skuSize,
+          packageFormat: pkg.packageFormat || 'retail_pack',
+          containerType: pkg.containerType || 'Pack / Jar',
+          remainingBulkKg: pkg.remainingBulkKg,
+          remainingSacks: pkg.remainingSacks,
           warehouse: pkg.warehouse && pkg.warehouse !== 'Suryapet' ? pkg.warehouse : 'Factory Warehouse',
           manufacturedDate: pkg.packedAt || pkg.createdAt,
           expiryDate: pkg.expiryDate,
@@ -637,6 +644,7 @@ export const traceBatchRecall = async (req: Request, res: Response) => {
     const matchingPackages = (memoryStore.packages || []).filter(
       (pkg: any) =>
         (pkg.outputId || '').toLowerCase().includes(query) ||
+        (pkg.packBatchCode || '').toLowerCase().includes(query) ||
         (pkg.lotNumber || '').toLowerCase().includes(query) ||
         (pkg.sourceBatches || []).some((sb: any) => (sb.batchCode || '').toLowerCase().includes(query))
     );
@@ -646,6 +654,7 @@ export const traceBatchRecall = async (req: Request, res: Response) => {
         o.batchAllocations.some(
           a =>
             a.batchCode.toLowerCase().includes(query) ||
+            (a.packBatchCode || '').toLowerCase().includes(query) ||
             a.outputId.toLowerCase().includes(query) ||
             a.lotNumber.toLowerCase().includes(query) ||
             (a.sourceBatchCodes || []).some(c => c.toLowerCase().includes(query))
@@ -655,6 +664,7 @@ export const traceBatchRecall = async (req: Request, res: Response) => {
         const relevantAllocs = o.batchAllocations.filter(
           a =>
             a.batchCode.toLowerCase().includes(query) ||
+            (a.packBatchCode || '').toLowerCase().includes(query) ||
             a.outputId.toLowerCase().includes(query) ||
             a.lotNumber.toLowerCase().includes(query) ||
             (a.sourceBatchCodes || []).some(c => c.toLowerCase().includes(query))

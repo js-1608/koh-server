@@ -42,6 +42,8 @@ import {
   deleteRecipe,
   getPackages,
   createPackage,
+  repackBulkPackage,
+  dispatchPackageToWarehouse,
   deletePackage,
   getProductTrace
 } from '../controllers/productionController';
@@ -318,6 +320,8 @@ router.delete('/production/recipes/:id', deleteRecipe);
 // Packing Stage Multi-Batch Mixing & Output Management
 router.get('/production/packages', getPackages);
 router.post('/production/packages', createPackage);
+router.post('/production/packages/:id/repack', repackBulkPackage);
+router.post('/production/packages/:id/dispatch', dispatchPackageToWarehouse);
 router.delete('/production/packages/:id', deletePackage);
 
 // Product History & Complete Lineage Traceability

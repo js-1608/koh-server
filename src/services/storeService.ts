@@ -97,6 +97,7 @@ export interface IStoreReceipt {
   landedCostPerKg: number;
   paymentStatus: 'unpaid' | 'partial' | 'paid';
   status: 'received' | 'partially_sorted' | 'sorted' | 'in_batch' | 'dispatched';
+  rootBatchCode?: string;
   batchCode?: string;
   batchCodes?: string[];
   usedRawKg?: number;
@@ -165,6 +166,16 @@ export interface IStoreBatch {
     sortedAt?: Date;
     sortedBy?: string;
     notes?: string;
+    isCompleted?: boolean;
+    entries?: Array<{
+      entryId: string;
+      entryNumber: number;
+      weightKg: number;
+      shift?: string;
+      notes?: string;
+      recordedAt: string;
+      recordedBy?: string;
+    }>;
   };
   dehydration: {
     dryerId: string;
@@ -210,6 +221,7 @@ export interface IStoreBatch {
   };
   powdering: {
     isPowdered: boolean;
+    skipped?: boolean;
     preSievedWeightKg: number;
     powderedWeightKg: number;
     meshSize: string;
@@ -234,6 +246,23 @@ export interface IStoreBatch {
     lotNumber: string;
     bestBefore?: Date;
     notes?: string;
+    packingRuns?: Array<{
+      runId: string;
+      runNumber: number;
+      outputId: string;
+      packBatchCode: string;
+      lotNumber: string;
+      skuId?: string;
+      skuCode?: string;
+      skuName: string;
+      skuSize: string;
+      packsProduced: number;
+      startPowderKg: number;
+      usedPowderKg: number;
+      leftPowderKg: number;
+      packedAt: string;
+      packedBy?: string;
+    }>;
   };
   dispatch: {
     destination: string;
@@ -278,6 +307,7 @@ export interface IStoreBatch {
 export interface IStorePackage {
   _id: string;
   outputId: string; // e.g. OP-20261015-01
+  packBatchCode?: string; // e.g. BC-20261209-01-P01 (parent batch + partial pack seq)
   productId: string; // e.g. OP-20261015-01
   skuId?: string;
   skuCode?: string;
@@ -293,10 +323,34 @@ export interface IStorePackage {
   expiryDate: Date | string;
   packedAt: Date | string;
   packedBy: string;
+  packageFormat?: 'bulk_sack' | 'retail_pack';
+  containerType?: string;
+  sackWeightKg?: number;
+  remainingBulkKg?: number;
+  remainingSacks?: number;
+  parentPackageId?: string;
+  parentOutputId?: string;
+  parentPackBatchCode?: string;
+  repackRuns?: Array<{
+    repackId: string;
+    childPackageId: string;
+    childOutputId: string;
+    childPackBatchCode: string;
+    containerType: string;
+    skuName: string;
+    skuSize: string;
+    packsProduced: number;
+    usedBulkKg: number;
+    leftBulkKg: number;
+    targetWarehouse?: string;
+    repackedAt: string;
+    repackedBy?: string;
+  }>;
   sourceBatches: {
     batchId?: string;
     batchCode: string;
     produce: string;
+    batchStartKg?: number;
     quantityUsedKg: number;
     isPowdered: boolean;
     remainingKg: number;
@@ -332,6 +386,7 @@ export interface IStoreRetailOrderItem {
 export interface IStoreRetailBatchAllocation {
   packageId: string;
   outputId: string;
+  packBatchCode?: string;
   batchCode: string;
   sourceBatchCodes: string[];
   lotNumber: string;
@@ -354,6 +409,7 @@ export interface IStoreRetailReturnRecord {
   skuName: string;
   packageId: string;
   outputId: string;
+  packBatchCode?: string;
   batchCode: string;
   lotNumber: string;
   quantity: number;
@@ -1467,6 +1523,7 @@ export const registerDbSyncHandler = (fn: (collectionName?: keyof IMemoryStore) 
 
 // Debounce timer for MongoDB persist to batch rapid mutations cleanly
 let syncTimeout: NodeJS.Timeout | null = null;
+let syncAllPending = false;
 const pendingCollections = new Set<keyof IMemoryStore>();
 
 export const saveStore = (collectionName?: keyof IMemoryStore) => {
@@ -1475,6 +1532,9 @@ export const saveStore = (collectionName?: keyof IMemoryStore) => {
 
     if (collectionName) {
       pendingCollections.add(collectionName);
+    } else {
+      // Calling saveStore() with no collection means a full persist was requested
+      syncAllPending = true;
     }
 
     if (syncTimeout) {
@@ -1485,7 +1545,10 @@ export const saveStore = (collectionName?: keyof IMemoryStore) => {
       syncTimeout = null;
       if (!dbSyncHandler) return;
 
-      if (pendingCollections.size > 0 && pendingCollections.size <= 5) {
+      const shouldSyncAll = syncAllPending || pendingCollections.size > 12;
+      syncAllPending = false;
+
+      if (!shouldSyncAll && pendingCollections.size > 0) {
         const toSync = Array.from(pendingCollections);
         pendingCollections.clear();
         toSync.forEach(col => {

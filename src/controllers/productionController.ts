@@ -36,11 +36,13 @@ export const getProductionStats = async (req: Request, res: Response) => {
       batches = batches.filter(b => b.produce.toLowerCase().includes(produceFilter.toLowerCase()));
     }
 
-    const awaitingSorting = receipts.filter(r => getReceiptRemainingRawKg(r) > 0.1).length;
+    const awaitingSorting =
+      receipts.filter(r => getReceiptRemainingRawKg(r) > 0.1).length +
+      batches.filter(b => b.currentStage === 'sorting' && b.status === 'active').length;
     const dehydrationOpen = batches.filter(b => b.currentStage === 'dehydration' && b.status === 'active' && !b.dispatch?.dispatched).length;
-    const awaitingPowdering = batches.filter(b => (b.currentStage === 'powdering' || (getBatchRemainingDehydrationKg(b) <= 0.1 && b.dehydration?.postDryWeightKg && b.dehydration.postDryWeightKg > 0)) && !b.powdering?.isPowdered && b.status === 'active').length;
-    const readyToPack = batches.filter(b => (b.powdering?.isPowdered === true && (b.powdering?.powderedWeightKg || b.totalFinishedKg || 0) > 0) && (!b.packing?.totalPacksProduced || b.packing.totalPacksProduced === 0) && b.status === 'active').length;
-    const awaitingDispatch = batches.filter(b => (b.currentStage === 'dispatch' || (b.packing?.totalPacksProduced > 0 && b.powdering?.isPowdered)) && b.dispatch?.status !== 'delivered' && !b.dispatch?.dispatched && b.currentStage !== 'completed').length;
+    const awaitingPowdering = batches.filter(b => (b.currentStage === 'powdering' || (getBatchRemainingDehydrationKg(b) <= 0.1 && b.dehydration?.postDryWeightKg && b.dehydration.postDryWeightKg > 0)) && !b.powdering?.isPowdered && !b.powdering?.skipped && b.currentStage !== 'packing' && b.currentStage !== 'dispatch' && b.status === 'active').length;
+    const readyToPack = batches.filter(b => ((b.powdering?.isPowdered === true || b.powdering?.skipped === true || b.currentStage === 'packing') && getBatchAvailablePowderKg(b) > 0.05) && b.status === 'active').length;
+    const awaitingDispatch = batches.filter(b => (b.currentStage === 'dispatch' || (b.packing?.totalPacksProduced > 0)) && b.dispatch?.status !== 'delivered' && !b.dispatch?.dispatched && b.currentStage !== 'completed').length;
 
     return res.json({
       awaitingSorting,
@@ -356,7 +358,7 @@ export const createBatch = async (req: Request, res: Response) => {
 
     const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const countToday = memoryStore.batches.length + 1;
-    const batchCode = (req.body.batchCode || '').trim() || `BC-${todayStr}-${String(countToday).padStart(2, '0')}`;
+    const requestedBatchCode = (req.body.batchCode || '').trim();
 
     // Sum weights from linked RM receipts (supports partial multi-shift sorting via rawUsedKg)
     const requestedRawUsed = req.body.rawUsedKg !== undefined ? Number(req.body.rawUsedKg) : undefined;
@@ -365,6 +367,45 @@ export const createBatch = async (req: Request, res: Response) => {
     let receiptAvailableBeforeKg = 0;
     let firstRec: any = null;
     const selectedRmIds = Array.isArray(rmIds) ? rmIds : (rmIds ? [rmIds] : []);
+    let assignedBatchCode = requestedBatchCode || `BC-${todayStr}-${String(countToday).padStart(2, '0')}`;
+
+    if (selectedRmIds.length === 1 && !requestedBatchCode) {
+      const targetRec = memoryStore.receipts.find(r => r.rmId === selectedRmIds[0] || r._id === selectedRmIds[0]) as any;
+      if (targetRec) {
+        const avail = getReceiptRemainingRawKg(targetRec);
+        const plannedUse = requestedRawUsed !== undefined ? Math.max(0, requestedRawUsed) : avail;
+        const existingCount = Array.isArray(targetRec.batchCodes) ? targetRec.batchCodes.length : 0;
+        const isPartialSplit = existingCount > 0 || plannedUse < avail - 0.1;
+        if (isPartialSplit) {
+          if (!targetRec.rootBatchCode) {
+            targetRec.rootBatchCode = `BC-${todayStr}-${String(countToday).padStart(2, '0')}`;
+          }
+          assignedBatchCode = `${targetRec.rootBatchCode}-S${existingCount + 1}`;
+        }
+      }
+    }
+    const batchCode = assignedBatchCode;
+
+    const initialSortedSumCheck = Array.isArray(req.body.sortingEntries)
+      ? req.body.sortingEntries.reduce((s: number, e: any) => {
+          const w = typeof e === 'number' || typeof e === 'string'
+            ? parseFloat(String(e))
+            : parseFloat(String(e?.weightKg ?? e?.weight ?? 0));
+          return s + (w && !isNaN(w) && w > 0 ? w : 0);
+        }, 0)
+      : 0;
+
+    if (selectedRmIds.length === 1 && initialSortedSumCheck > 0) {
+      const checkRec = memoryStore.receipts.find(r => r.rmId === selectedRmIds[0] || r._id === selectedRmIds[0]);
+      if (checkRec) {
+        const avail = requestedRawUsed !== undefined ? requestedRawUsed : getReceiptRemainingRawKg(checkRec);
+        if (initialSortedSumCheck > avail + 0.05) {
+          return res.status(400).json({
+            error: `Total sorted weight (${initialSortedSumCheck.toFixed(2)} kg) cannot exceed initial raw weight (${avail.toFixed(2)} kg).`
+          });
+        }
+      }
+    }
 
     for (const rmId of selectedRmIds) {
       const rec = memoryStore.receipts.find(r => r.rmId === rmId || r._id === rmId);
@@ -402,8 +443,77 @@ export const createBatch = async (req: Request, res: Response) => {
     const receiptDate = req.body.receiptDate ? new Date(req.body.receiptDate) : (firstRec?.receiptDate || new Date());
     const weekInfo = getWeekNumber(receiptDate);
 
+    // Support sorted-only incremental entries (when initial raw weight is known, sorted output is logged across shifts)
+    const rawEntriesInput = Array.isArray(req.body.sortingEntries) ? req.body.sortingEntries : [];
+    const normalizedEntries = rawEntriesInput
+      .map((entry: any, idx: number) => {
+        const weightVal = typeof entry === 'number' || typeof entry === 'string'
+          ? parseFloat(String(entry))
+          : parseFloat(String(entry?.weightKg ?? entry?.weight ?? 0));
+        if (!weightVal || isNaN(weightVal) || weightVal <= 0) return null;
+        return {
+          entryId: `SE-${Date.now()}-${idx + 1}`,
+          entryNumber: idx + 1,
+          weightKg: parseFloat(weightVal.toFixed(2)),
+          shift: (typeof entry === 'object' && entry?.shift) || req.body.shift || 'Morning (6am-2pm)',
+          notes: (typeof entry === 'object' && entry?.notes) || '',
+          recordedAt: new Date().toISOString(),
+          recordedBy: (typeof entry === 'object' && entry?.recordedBy) || req.body.sortedBy || 'Supervisor'
+        };
+      })
+      .filter(Boolean) as any[];
+
+    const initialSortedSum = normalizedEntries.reduce((s, e) => s + Number(e.weightKg || 0), 0);
+    if (normalizedEntries.length > 0 && initialSortedSum > totalRawKg + 0.05) {
+      return res.status(400).json({
+        error: `Total sorted weight (${initialSortedSum.toFixed(2)} kg) cannot exceed initial raw weight (${totalRawKg.toFixed(2)} kg).`
+      });
+    }
+
+    const effectiveSortedWeight = normalizedEntries.length > 0
+      ? parseFloat(initialSortedSum.toFixed(2))
+      : (req.body.sorting?.sortedWeightKg !== undefined ? Number(req.body.sorting.sortedWeightKg) : totalRawKg);
+    const effectiveRejection = normalizedEntries.length > 0
+      ? Math.max(0, parseFloat((totalRawKg - effectiveSortedWeight).toFixed(2)))
+      : (req.body.sorting?.rejectionWeightKg || 0);
+    const effectiveRejectionPct = normalizedEntries.length > 0 && totalRawKg > 0
+      ? parseFloat(((effectiveRejection / totalRawKg) * 100).toFixed(2))
+      : (req.body.sorting?.rejectionRatePercent || 0);
+    const sortingCompletedAtCreate = req.body.sorting?.isCompleted !== undefined
+      ? Boolean(req.body.sorting.isCompleted)
+      : (req.body.currentStage && req.body.currentStage !== 'sorting');
+
+    const generatedBatchId = `btc_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+    if (firstRec && normalizedEntries.length > 0) {
+      if (!firstRec.sortingRuns) firstRec.sortingRuns = [];
+      let runningSorted = 0;
+      for (const e of normalizedEntries) {
+        runningSorted = parseFloat((runningSorted + e.weightKg).toFixed(2));
+        const projWaste = Math.max(0, parseFloat((totalRawKg - runningSorted).toFixed(2)));
+        firstRec.sortingRuns.unshift({
+          runId: e.entryId,
+          runNumber: firstRec.sortingRuns.length + 1,
+          batchId: generatedBatchId,
+          batchCode,
+          date: e.recordedAt,
+          shift: e.shift,
+          startWeightKg: receiptStartWeightKg || totalRawKg,
+          availableBeforeKg: receiptAvailableBeforeKg || totalRawKg,
+          usedWeightKg: e.weightKg,
+          sortedOutputKg: e.weightKg,
+          rejectionWeightKg: projWaste,
+          rejectionRatePercent: totalRawKg > 0 ? parseFloat(((projWaste / totalRawKg) * 100).toFixed(2)) : 0,
+          leftWeightKg: Math.max(0, parseFloat((totalRawKg - runningSorted).toFixed(2))),
+          sortedBy: e.recordedBy,
+          notes: notes || e.notes || ''
+        });
+      }
+      saveStore('receipts');
+    }
+
     const newBatch = {
-      _id: `btc_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      _id: generatedBatchId,
       batchCode,
       produce: produce || (selectedRmIds.length ? (firstRec?.produce || 'Amla') : (req.body.produce || 'Amla')),
       farmerId,
@@ -417,12 +527,16 @@ export const createBatch = async (req: Request, res: Response) => {
         startWeightKg: receiptStartWeightKg || totalRawKg,
         availableBeforeKg: receiptAvailableBeforeKg || totalRawKg,
         rawWeightKg: totalRawKg,
-        sortedWeightKg: req.body.sorting?.sortedWeightKg || totalRawKg,
-        rejectionWeightKg: req.body.sorting?.rejectionWeightKg || 0,
-        rejectionRatePercent: req.body.sorting?.rejectionRatePercent || 0,
-        leftWeightKg: firstRec ? getReceiptRemainingRawKg(firstRec) : 0,
+        sortedWeightKg: effectiveSortedWeight,
+        rejectionWeightKg: effectiveRejection,
+        rejectionRatePercent: effectiveRejectionPct,
+        leftWeightKg: normalizedEntries.length > 0
+          ? Math.max(0, parseFloat((totalRawKg - effectiveSortedWeight).toFixed(2)))
+          : (firstRec ? getReceiptRemainingRawKg(firstRec) : 0),
         shift: req.body.shift || 'Morning (6am-2pm)',
-        notes: notes || req.body.sorting?.notes || ''
+        notes: notes || req.body.sorting?.notes || '',
+        isCompleted: sortingCompletedAtCreate,
+        entries: normalizedEntries
       },
       dehydration: {
         dryerId: req.body.dehydration?.dryerId || 'Dryer A1',
@@ -430,10 +544,10 @@ export const createBatch = async (req: Request, res: Response) => {
         tempC: req.body.dehydration?.tempC || 58,
         fanSpeed: req.body.dehydration?.fanSpeed || 'Level 4 (High)',
         preProcessSteps: req.body.dehydration?.preProcessSteps || ['Washing', 'Slicing 4mm'],
-        startWeightKg: req.body.sorting?.sortedWeightKg || totalRawKg,
+        startWeightKg: effectiveSortedWeight,
         totalUsedKg: 0,
-        remainingToDryKg: req.body.sorting?.sortedWeightKg || totalRawKg,
-        preDryWeightKg: req.body.dehydration?.preDryWeightKg || totalRawKg,
+        remainingToDryKg: effectiveSortedWeight,
+        preDryWeightKg: req.body.dehydration?.preDryWeightKg || effectiveSortedWeight,
         postDryWeightKg: req.body.dehydration?.postDryWeightKg || 0,
         yieldPercent: req.body.dehydration?.yieldPercent || 0,
         labourCost: req.body.dehydration?.labourCost || 0,
@@ -491,25 +605,70 @@ export const updateBatchStage = async (req: Request, res: Response) => {
     const batch = memoryStore.batches[index];
 
     if (stage === 'sorting' && stageData) {
-      const raw = Number(stageData.rawWeightKg || batch.sorting.rawWeightKg || batch.totalRawKg);
-      const sorted = Number(stageData.sortedWeightKg) || 0;
-      const rejection = Math.max(0, parseFloat((raw - sorted).toFixed(2)));
-      const rejectionPct = raw > 0 ? parseFloat(((rejection / raw) * 100).toFixed(2)) : 0;
-      const shiftLabel = stageData.shift || batch.sorting.shift || 'Morning (6am-2pm)';
-
       const linkedRec = Array.isArray(batch.rmIds) && batch.rmIds.length > 0
         ? memoryStore.receipts.find(r => r.rmId === batch.rmIds[0] || r._id === batch.rmIds[0])
         : undefined;
 
+      const raw = Number(stageData.rawWeightKg || batch.sorting.startWeightKg || batch.sorting.rawWeightKg || batch.totalRawKg);
       const startWeightKg = Number(stageData.startWeightKg || batch.sorting.startWeightKg || linkedRec?.initialWeightKg || raw);
       const availableBeforeKg = Number(stageData.availableBeforeKg || batch.sorting.availableBeforeKg || raw);
-      const leftWeightKg = linkedRec
-        ? getReceiptRemainingRawKg(linkedRec)
-        : Math.max(0, Number(stageData.leftWeightKg ?? batch.sorting.leftWeightKg ?? 0));
+      const shiftLabel = stageData.shift || batch.sorting.shift || 'Morning (6am-2pm)';
+      const existingEntries = Array.isArray(batch.sorting?.entries) ? [...batch.sorting.entries] : [];
+
+      // Mode 1: Add one or more incremental sorted weight entries (e.g. Shift 1: 100kg, Shift 2: 200kg, Shift 3: 50kg)
+      const incomingEntriesRaw = stageData.addEntry
+        ? [stageData.addEntry]
+        : (Array.isArray(stageData.addEntries) ? stageData.addEntries : []);
+
+      let updatedEntries = existingEntries;
+      if (incomingEntriesRaw.length > 0) {
+        for (const item of incomingEntriesRaw) {
+          const w = parseFloat(String(typeof item === 'number' || typeof item === 'string' ? item : (item?.weightKg ?? item?.weight ?? 0)));
+          if (!w || isNaN(w) || w <= 0) {
+            return res.status(400).json({ error: 'Sorted weight entry must be greater than 0 kg.' });
+          }
+          updatedEntries.push({
+            entryId: `SE-${Date.now()}-${updatedEntries.length + 1}`,
+            entryNumber: updatedEntries.length + 1,
+            weightKg: parseFloat(w.toFixed(2)),
+            shift: (typeof item === 'object' && item?.shift) || shiftLabel,
+            notes: (typeof item === 'object' && item?.notes) || stageData.notes || '',
+            recordedAt: new Date().toISOString(),
+            recordedBy: (typeof item === 'object' && item?.recordedBy) || stageData.sortedBy || 'Supervisor'
+          });
+        }
+      }
+
+      const entriesSum = updatedEntries.reduce((s, e) => s + Number(e.weightKg || 0), 0);
+      const sorted = incomingEntriesRaw.length > 0
+        ? parseFloat(entriesSum.toFixed(2))
+        : (stageData.sortedWeightKg !== undefined
+            ? Number(stageData.sortedWeightKg) || 0
+            : (updatedEntries.length > 0 ? parseFloat(entriesSum.toFixed(2)) : 0));
+
+      if (sorted > raw + 0.05) {
+        return res.status(400).json({
+          error: `Total sorted weight (${sorted.toFixed(2)} kg) cannot exceed initial raw weight (${raw.toFixed(2)} kg).`
+        });
+      }
+      if (moveToNextStage && sorted <= 0) {
+        return res.status(400).json({
+          error: 'At least one sorted weight entry (> 0 kg) is required before completing the batch.'
+        });
+      }
+
+      const rejection = Math.max(0, parseFloat((raw - sorted).toFixed(2)));
+      const rejectionPct = raw > 0 ? parseFloat(((rejection / raw) * 100).toFixed(2)) : 0;
+      const isComplete = Boolean(moveToNextStage);
+      const leftWeightKg = isComplete
+        ? (linkedRec ? getReceiptRemainingRawKg(linkedRec) : 0)
+        : Math.max(0, parseFloat((raw - sorted).toFixed(2)));
+
+      const { addEntry: _ae, addEntries: _aes, ...cleanStageData } = stageData;
 
       batch.sorting = {
         ...batch.sorting,
-        ...stageData,
+        ...cleanStageData,
         startWeightKg,
         availableBeforeKg,
         rawWeightKg: raw,
@@ -518,33 +677,62 @@ export const updateBatchStage = async (req: Request, res: Response) => {
         rejectionRatePercent: rejectionPct,
         leftWeightKg,
         shift: shiftLabel,
+        notes: stageData.notes !== undefined ? stageData.notes : batch.sorting.notes,
+        isCompleted: isComplete,
+        entries: updatedEntries,
         sortedAt: new Date()
       };
       batch.dehydration.startWeightKg = sorted;
       batch.dehydration.totalUsedKg = 0;
       batch.dehydration.remainingToDryKg = sorted;
       batch.dehydration.preDryWeightKg = sorted;
-      if (moveToNextStage) batch.currentStage = 'dehydration';
+      if (moveToNextStage) {
+        batch.currentStage = 'dehydration';
+      }
 
       if (linkedRec) {
         if (!linkedRec.sortingRuns) linkedRec.sortingRuns = [];
-        linkedRec.sortingRuns.unshift({
-          runId: `SR-${Date.now()}`,
-          runNumber: linkedRec.sortingRuns.length + 1,
-          batchId: batch._id,
-          batchCode: batch.batchCode,
-          date: new Date().toISOString(),
-          shift: shiftLabel,
-          startWeightKg,
-          availableBeforeKg,
-          usedWeightKg: raw,
-          sortedOutputKg: sorted,
-          rejectionWeightKg: rejection,
-          rejectionRatePercent: rejectionPct,
-          leftWeightKg,
-          sortedBy: stageData.sortedBy || 'Supervisor',
-          notes: stageData.notes || ''
-        });
+        if (incomingEntriesRaw.length > 0) {
+          const latestEntry = updatedEntries[updatedEntries.length - 1];
+          linkedRec.sortingRuns.unshift({
+            runId: latestEntry.entryId,
+            runNumber: linkedRec.sortingRuns.length + 1,
+            batchId: batch._id,
+            batchCode: batch.batchCode,
+            date: latestEntry.recordedAt,
+            shift: latestEntry.shift || shiftLabel,
+            startWeightKg,
+            availableBeforeKg: raw,
+            usedWeightKg: latestEntry.weightKg,
+            sortedOutputKg: latestEntry.weightKg,
+            rejectionWeightKg: rejection,
+            rejectionRatePercent: rejectionPct,
+            leftWeightKg,
+            sortedBy: latestEntry.recordedBy || stageData.sortedBy || 'Supervisor',
+            notes: latestEntry.notes || stageData.notes || ''
+          });
+        } else {
+          linkedRec.sortingRuns.unshift({
+            runId: `SR-${Date.now()}`,
+            runNumber: linkedRec.sortingRuns.length + 1,
+            batchId: batch._id,
+            batchCode: batch.batchCode,
+            date: new Date().toISOString(),
+            shift: shiftLabel,
+            startWeightKg,
+            availableBeforeKg,
+            usedWeightKg: raw,
+            sortedOutputKg: sorted,
+            rejectionWeightKg: rejection,
+            rejectionRatePercent: rejectionPct,
+            leftWeightKg,
+            sortedBy: stageData.sortedBy || 'Supervisor',
+            notes: stageData.notes || ''
+          });
+        }
+        if (isComplete && getReceiptRemainingRawKg(linkedRec) <= 0.1) {
+          linkedRec.status = 'sorted';
+        }
         saveStore('receipts');
       }
       saveStore('batches');
@@ -626,28 +814,40 @@ export const updateBatchStage = async (req: Request, res: Response) => {
       batch.remainingKg = cumulativePostDry;
       batch.powdering.preSievedWeightKg = cumulativePostDry;
       if (moveToNextStage && (leftWeightKg <= 0.1 || Boolean(stageData.forceCloseToNextStage))) {
-        batch.currentStage = 'powdering';
+        if (stageData.skipPowdering) {
+          batch.powdering.isPowdered = false;
+          batch.powdering.skipped = true;
+          batch.powdering.powderedWeightKg = cumulativePostDry;
+          batch.powdering.meshSize = 'Unmilled / Direct Pack';
+          batch.currentStage = 'packing';
+        } else {
+          batch.currentStage = 'powdering';
+        }
       } else {
         batch.currentStage = 'dehydration';
       }
       saveStore('batches');
     } else if (stage === 'powdering' && stageData) {
       const isPowdered = stageData.isPowdered !== false;
-      const preSieved = Number(stageData.preSievedWeightKg || batch.powdering.preSievedWeightKg);
-      const powdered = isPowdered ? (Number(stageData.powderedWeightKg) || preSieved) : preSieved;
+      const skipped = Boolean(stageData.skipped) || !isPowdered;
+      const preSieved = Number(stageData.preSievedWeightKg || batch.powdering.preSievedWeightKg || batch.dehydration?.postDryWeightKg || batch.totalFinishedKg || 0);
+      const powdered = isPowdered ? (Number(stageData.powderedWeightKg) || preSieved) : (Number(stageData.powderedWeightKg) || preSieved);
       const loss = isPowdered ? Math.max(0, preSieved - powdered) : 0;
 
       batch.powdering = {
         ...batch.powdering,
         ...stageData,
         isPowdered,
+        skipped,
         preSievedWeightKg: preSieved,
         powderedWeightKg: powdered,
         lossWeightKg: parseFloat(loss.toFixed(2)),
-        powderedAt: new Date()
+        powderedAt: isPowdered ? new Date() : undefined
       };
       batch.totalFinishedKg = powdered;
+      batch.remainingKg = powdered;
       if (moveToNextStage) batch.currentStage = 'packing';
+      saveStore('batches');
     } else if (stage === 'packing' && stageData) {
       const packWeightGm = Number(stageData.packWeightGm) || 100;
       const availableBefore = getBatchAvailablePowderKg(batch);
@@ -1210,10 +1410,11 @@ export const getInventory = async (req: Request, res: Response) => {
       b => b.status === 'active' && b.currentStage !== 'completed' && !b.isCombinedInto
     );
 
-    // Available powdered stock remaining in Factory after packing/blending deductions
+    // Available powdered OR direct-pack dehydrated stock remaining in Factory after packing/blending deductions
     const availablePowderStock = memoryStore.batches
       .filter(b => {
-        if (!b.powdering?.isPowdered) return false;
+        const packReady = Boolean(b.powdering?.isPowdered || b.powdering?.skipped || b.currentStage === 'packing');
+        if (!packReady) return false;
         if (b.currentStage === 'completed' || b.status === 'completed' || b.isCombinedInto || b.dispatch?.dispatched) {
           return false;
         }
@@ -1221,20 +1422,22 @@ export const getInventory = async (req: Request, res: Response) => {
       })
       .map(b => {
         const availableKg = getBatchAvailablePowderKg(b);
-        const initialPowderedKg = Number(b.powdering?.powderedWeightKg ?? b.totalFinishedKg ?? availableKg) || availableKg;
+        const isPowdered = Boolean(b.powdering?.isPowdered);
+        const initialPowderedKg = Number(b.powdering?.powderedWeightKg ?? b.dehydration?.postDryWeightKg ?? b.totalFinishedKg ?? availableKg) || availableKg;
         const consumedKg = Math.max(0, parseFloat((initialPowderedKg - availableKg).toFixed(2)));
         return {
           _id: b._id,
           batchCode: b.batchCode,
           produce: b.produce,
           farmerName: b.farmerName || '',
-          meshSize: b.powdering?.meshSize || '80 Mesh',
+          isPowdered,
+          meshSize: isPowdered ? (b.powdering?.meshSize || '80 Mesh') : 'Unmilled (Direct Pack)',
           currentStage: b.currentStage,
           initialPowderedKg,
           consumedKg,
           availableKg,
           notes: b.powdering?.notes || b.sorting?.notes || '',
-          powderedAt: b.powdering?.powderedAt || b.createdAt
+          powderedAt: b.powdering?.powderedAt || b.dehydration?.completedAt || b.createdAt
         };
       });
 
@@ -2670,7 +2873,135 @@ export const getPackages = async (req: Request, res: Response) => {
   }
 };
 
-// Create a package mixing multiple batches/powders with net powder deduction & SKU stock sync
+const parseSizeToKg = (sizeStr?: string, fallbackKg = 2): number => {
+  const clean = String(sizeStr || '').toLowerCase().trim();
+  if (!clean) return fallbackKg;
+  if (clean.endsWith('kg')) return parseFloat(clean.replace('kg', '')) || fallbackKg;
+  if (clean.endsWith('gm')) return (parseFloat(clean.replace('gm', '')) || 100) / 1000;
+  if (clean.endsWith('g')) return (parseFloat(clean.replace('g', '')) || 100) / 1000;
+  return parseFloat(clean) || fallbackKg;
+};
+
+const resolveWarehouseChannelKey = (warehouseOrChannel?: string): 'amazon' | 'shopify' | 'blinkit' | 'b2b' | null => {
+  const s = String(warehouseOrChannel || '').toLowerCase();
+  if (!s) return null;
+  if (s.includes('amazon') || s.includes('fba')) return 'amazon';
+  if (s.includes('shopify') || s.includes('d2c') || s.includes('b2c') || s.includes('shiprocket')) return 'shopify';
+  if (s.includes('blinkit') || s.includes('zepto') || s.includes('instamart') || s.includes('quick')) return 'blinkit';
+  if (s.includes('b2b') || s.includes('wholesale') || s.includes('institutional') || s.includes('export')) return 'b2b';
+  return null;
+};
+
+const executePackageWarehouseDispatch = ({
+  pkg,
+  targetWarehouse,
+  channel,
+  destination,
+  quantity,
+  vehicleNo,
+  qcInspector,
+  qualitySignOff,
+  dispatchedBy,
+  notes
+}: {
+  pkg: any;
+  targetWarehouse: string;
+  channel?: string;
+  destination?: string;
+  quantity?: number;
+  vehicleNo?: string;
+  qcInspector?: string;
+  qualitySignOff?: boolean;
+  dispatchedBy?: string;
+  notes?: string;
+}) => {
+  const availUnits = typeof pkg.availableUnits === 'number'
+    ? Math.max(0, pkg.availableUnits)
+    : Math.max(0, (Number(pkg.totalPacksProduced) || 0) - (Number(pkg.allocatedUnits) || 0));
+
+  const dispatchQty = quantity !== undefined && Number(quantity) > 0
+    ? Math.round(Number(quantity))
+    : availUnits;
+
+  if (dispatchQty <= 0) {
+    throw new Error('No remaining units/sacks available in this package to dispatch.');
+  }
+  if (dispatchQty > availUnits) {
+    throw new Error(`Requested ${dispatchQty} units exceeds available ${availUnits} units in ${pkg.outputId}.`);
+  }
+
+  const destLabel = destination || targetWarehouse || 'Warehouse Dispatch';
+  const chLabel = channel || targetWarehouse || pkg.channel || 'Warehouse Dispatch';
+
+  pkg.availableUnits = Math.max(0, availUnits - dispatchQty);
+  pkg.allocatedUnits = (Number(pkg.allocatedUnits) || 0) + dispatchQty;
+  if (pkg.packageFormat === 'bulk_sack') {
+    const sackKg = Number(pkg.sackWeightKg || pkg.skuSizeKg || 5);
+    const kgMoved = parseFloat((dispatchQty * sackKg).toFixed(2));
+    pkg.remainingSacks = Math.max(0, pkg.availableUnits);
+    pkg.remainingBulkKg = Math.max(0, parseFloat(((Number(pkg.remainingBulkKg) || 0) - kgMoved).toFixed(2)));
+  }
+
+  pkg.warehouse = targetWarehouse || destLabel;
+  pkg.channel = chLabel;
+  pkg.dispatch = {
+    ...(pkg.dispatch || {}),
+    destination: destLabel,
+    vehicleNo: vehicleNo || pkg.dispatch?.vehicleNo || 'TS 08 UB 4120',
+    dispatchedBy: dispatchedBy || pkg.dispatch?.dispatchedBy || 'Warehouse Incharge',
+    qcInspector: qcInspector || pkg.dispatch?.qcInspector || 'QC Lead',
+    qcInspectionDate: new Date(),
+    dispatchDate: new Date(),
+    qualitySignOff: qualitySignOff !== undefined ? Boolean(qualitySignOff) : true,
+    status: pkg.availableUnits <= 0 ? 'dispatched' : 'partially_dispatched',
+    notes: notes || pkg.dispatch?.notes || ''
+  };
+
+  // Update SKU channel split when a retail pack moves from Factory Warehouse to a selling channel warehouse
+  const channelKey = resolveWarehouseChannelKey(targetWarehouse || chLabel);
+  if (pkg.packageFormat !== 'bulk_sack' && pkg.skuId) {
+    const sku = (memoryStore.skus || []).find(s => s._id === pkg.skuId || s.skuCode === pkg.skuCode) as any;
+    if (sku && channelKey) {
+      if (!sku.channelStock) {
+        sku.channelStock = { factory: Number(sku.currentStock) || 0, amazon: 0, shopify: 0, blinkit: 0, b2b: 0 };
+      }
+      const factoryOnHand = Number(sku.channelStock.factory) || 0;
+      const moveQty = Math.min(factoryOnHand, dispatchQty);
+      sku.channelStock.factory = Math.max(0, factoryOnHand - moveQty);
+      sku.channelStock[channelKey] = (Number(sku.channelStock[channelKey]) || 0) + dispatchQty;
+      sku.currentStock =
+        (Number(sku.channelStock.factory) || 0) +
+        (Number(sku.channelStock.amazon) || 0) +
+        (Number(sku.channelStock.shopify) || 0) +
+        (Number(sku.channelStock.blinkit) || 0) +
+        (Number(sku.channelStock.b2b) || 0);
+      sku.lastChannelSyncAt = new Date().toISOString();
+      const thresh = Number(sku.reorderThreshold) || 50;
+      sku.status = sku.currentStock <= 0 ? 'out_of_stock' : sku.currentStock <= thresh ? 'low_stock' : 'active';
+      saveStore('skus');
+
+      recordStockMovement({
+        type: channelKey === 'amazon' ? 'transfer_to_fba' : 'transfer_to_quickcom',
+        skuId: sku._id,
+        skuCode: sku.skuCode,
+        skuName: sku.name,
+        batchCode: pkg.packBatchCode || pkg.sourceBatches?.[0]?.batchCode || pkg.outputId,
+        outputId: pkg.outputId,
+        channel: destLabel,
+        quantityDelta: dispatchQty,
+        unit: 'units',
+        balanceAfter: sku.channelStock[channelKey],
+        actor: dispatchedBy || 'Warehouse Incharge',
+        note: `Dispatched ${dispatchQty} units of ${pkg.packBatchCode || pkg.outputId} to ${destLabel}`
+      });
+      void autoSyncShopifyAtpForSkus([sku._id], `Warehouse Dispatch (${destLabel})`).catch(() => undefined);
+    }
+  }
+
+  return { pkg, dispatchQty, destination: destLabel, channelKey };
+};
+
+// Create a package mixing multiple batches/powders (supports Retail Jar/Packet OR Bulk 5kg Sack storage)
 export const createPackage = async (req: Request, res: Response) => {
   try {
     const {
@@ -2683,16 +3014,18 @@ export const createPackage = async (req: Request, res: Response) => {
       expiryDate,
       lotNumber,
       packedBy,
-      batchAllocations
+      batchAllocations,
+      packageFormat,
+      containerType,
+      targetWarehouse
     } = req.body;
 
-    const sizeStr = skuSize || '2kg';
-    const lowerSize = String(sizeStr).toLowerCase().trim();
-    const sizeKg = lowerSize.endsWith('kg')
-      ? parseFloat(lowerSize.replace('kg', '')) || 2
-      : lowerSize.endsWith('g')
-      ? (parseFloat(lowerSize.replace('g', '')) || 100) / 1000
-      : parseFloat(lowerSize) || 2;
+    const isBulkSack = packageFormat === 'bulk_sack' || String(containerType || '').toLowerCase().includes('sack');
+    const resolvedFormat: 'bulk_sack' | 'retail_pack' = isBulkSack ? 'bulk_sack' : 'retail_pack';
+    const resolvedContainer = containerType || (isBulkSack ? 'Bulk Sack' : 'Jar / Packet');
+
+    const sizeStr = skuSize || (isBulkSack ? '5kg' : '2kg');
+    const sizeKg = parseSizeToKg(sizeStr, isBulkSack ? 5 : 2);
     const packWeightGm = Math.round(sizeKg * 1000);
     const returnedKg = Math.max(0, Number(weightReturnedKg) || 0);
 
@@ -2732,35 +3065,80 @@ export const createPackage = async (req: Request, res: Response) => {
 
     const packsCount = Number(numberOfPacks) || (sizeKg > 0 ? Math.floor(netPackKg / sizeKg) : 1);
     if (packsCount <= 0) {
-      return res.status(400).json({ error: 'Number of packs must be at least 1.' });
+      return res.status(400).json({ error: isBulkSack ? 'Number of sacks must be at least 1.' : 'Number of packs must be at least 1.' });
     }
 
     const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const countToday = (memoryStore.packages || []).length + 1;
-    const outputId = req.body.outputId || `OP-${todayStr}-${String(countToday).padStart(2, '0')}`;
-    const generatedLot = lotNumber || `LOT-${todayStr.slice(2, 6)}-${String(countToday).padStart(2, '0')}`;
+    const existingPkgs = memoryStore.packages || [];
+    let seqNo = existingPkgs.length + 1;
+    let generatedOutputId = `OP-${todayStr}-${String(seqNo).padStart(2, '0')}`;
+    while (existingPkgs.some(p => p.outputId === generatedOutputId)) {
+      seqNo++;
+      generatedOutputId = `OP-${todayStr}-${String(seqNo).padStart(2, '0')}`;
+    }
+    const outputId = (req.body.outputId && !existingPkgs.some(p => p.outputId === req.body.outputId))
+      ? String(req.body.outputId).trim()
+      : generatedOutputId;
+
+    const primaryBatchCode = validAllocs[0].batch.batchCode;
+    const existingForPrimary = existingPkgs.filter(p =>
+      Array.isArray(p.sourceBatches) && p.sourceBatches.some((sb: any) => sb.batchCode === primaryBatchCode)
+    ).length;
+    const packSeq = existingForPrimary + 1;
+    const defaultPackBatchCode = validAllocs.length > 1
+      ? `${primaryBatchCode}-MIX-P${String(packSeq).padStart(2, '0')}`
+      : `${primaryBatchCode}-P${String(packSeq).padStart(2, '0')}`;
+    const packBatchCode = (req.body.packBatchCode || '').trim() || defaultPackBatchCode;
+    const generatedLot = (lotNumber || '').trim() || `LOT-${packBatchCode}`;
 
     const produceNames: string[] = [];
     validAllocs.forEach(({ batch }) => {
       if (!produceNames.includes(batch.produce)) produceNames.push(batch.produce);
     });
     const isBlend = produceNames.length > 1 || validAllocs.some(v => v.batch.isMixture);
-    const defaultSkuName = produceNames.length > 1
+    const anyPowdered = validAllocs.some(v => Boolean(v.batch.powdering?.isPowdered));
+    const defaultSkuName = isBulkSack
+      ? (produceNames.length > 1
+          ? `${produceNames.join(' & ')} Blend Bulk Sack (${sizeStr})`
+          : anyPowdered
+          ? `${produceNames[0] || 'Produce'} Powder Bulk Sack (${sizeStr})`
+          : `Dehydrated ${produceNames[0] || 'Produce'} Bulk Sack (${sizeStr})`)
+      : produceNames.length > 1
       ? `${produceNames.join(' & ')} Blend (${sizeStr})`
-      : `${produceNames[0] || 'Produce'} Powder (${sizeStr})`;
+      : anyPowdered
+      ? `${produceNames[0] || 'Produce'} Powder (${sizeStr})`
+      : `Dehydrated ${produceNames[0] || 'Produce'} (${sizeStr})`;
 
-    const syncedSku = syncSkuStockFromPacking({
-      skuId,
-      skuName: skuName || defaultSkuName,
-      packWeightGm,
-      produceNames,
-      packsCount,
-      isBlend
-    });
+    const finalSkuName = String(skuName || defaultSkuName).trim();
 
+    // Only retail Jar/Packet formats enter sellable retail SKU counts (bulk sacks hold intermediate inventory until repacked)
+    const syncedSku = isBulkSack
+      ? null
+      : syncSkuStockFromPacking({
+          skuId,
+          skuName: finalSkuName,
+          packWeightGm,
+          produceNames,
+          packsCount,
+          isBlend
+        });
+
+    const countToday = existingPkgs.length + 1;
     const sourceBatchesList: any[] = [];
     validAllocs.forEach(({ batch: b, qty }) => {
       const currentRemaining = getBatchAvailablePowderKg(b);
+      const batchStartKg = Number(b.powdering?.powderedWeightKg || b.dehydration?.postDryWeightKg || b.totalFinishedKg || currentRemaining) || currentRemaining;
+      if (!b.powdering?.isPowdered) {
+        b.powdering = {
+          ...(b.powdering || {}),
+          isPowdered: false,
+          skipped: true,
+          preSievedWeightKg: Number(b.powdering?.preSievedWeightKg || batchStartKg),
+          powderedWeightKg: Number(b.powdering?.powderedWeightKg || batchStartKg),
+          meshSize: b.powdering?.meshSize || 'Unmilled / Direct Pack',
+          lossWeightKg: Number(b.powdering?.lossWeightKg || 0)
+        };
+      }
       const returnedShare = totalMaterialUsedKg > 0 ? (qty / totalMaterialUsedKg) * returnedKg : 0;
       const netDeductedOnBatch = Math.max(0, parseFloat((qty - returnedShare).toFixed(2)));
       const newRemaining = Math.max(0, parseFloat((currentRemaining - netDeductedOnBatch).toFixed(2)));
@@ -2770,6 +3148,7 @@ export const createPackage = async (req: Request, res: Response) => {
         batchId: b._id,
         batchCode: b.batchCode,
         produce: b.produce,
+        batchStartKg,
         quantityUsedKg: netDeductedOnBatch,
         isPowdered: Boolean(b.powdering?.isPowdered),
         remainingKg: newRemaining
@@ -2777,20 +3156,39 @@ export const createPackage = async (req: Request, res: Response) => {
 
       const prevPacks = Number(b.packing?.totalPacksProduced) || 0;
       const prevPackedKg = Number(b.packing?.totalFinishedKg) || 0;
+      const existingPackingRuns = Array.isArray(b.packing?.packingRuns) ? [...b.packing.packingRuns] : [];
+      existingPackingRuns.unshift({
+        runId: `PR-${Date.now()}-${existingPackingRuns.length + 1}`,
+        runNumber: existingPackingRuns.length + 1,
+        outputId,
+        packBatchCode,
+        lotNumber: generatedLot,
+        skuId: syncedSku?._id,
+        skuCode: syncedSku?.skuCode || (isBulkSack ? `BULK-${sizeStr.toUpperCase()}` : undefined),
+        skuName: syncedSku?.name || finalSkuName,
+        skuSize: sizeStr,
+        packsProduced: packsCount,
+        startPowderKg: batchStartKg,
+        usedPowderKg: netDeductedOnBatch,
+        leftPowderKg: newRemaining,
+        packedAt: new Date().toISOString(),
+        packedBy: packedBy || 'Packing Crew A'
+      });
 
       b.packing = {
         ...b.packing,
         outputId,
-        skuId: syncedSku._id,
-        skuName: syncedSku.name,
+        skuId: syncedSku?._id || b.packing?.skuId,
+        skuName: syncedSku?.name || finalSkuName,
         packWeightGm,
-        channel: channel || 'Pending Stage 6 Dispatch',
+        channel: channel || (isBulkSack ? 'Factory Bulk Storage' : 'Pending Stage 6 Dispatch'),
         totalPacksProduced: prevPacks + packsCount,
         totalFinishedKg: parseFloat((prevPackedKg + netDeductedOnBatch).toFixed(2)),
         packedAt: new Date(),
         packedBy: packedBy || 'Packing Crew A',
         lotNumber: generatedLot,
-        bestBefore: expiryDate ? new Date(expiryDate) : new Date(Date.now() + 730 * 24 * 60 * 60 * 1000)
+        bestBefore: expiryDate ? new Date(expiryDate) : new Date(Date.now() + 730 * 24 * 60 * 60 * 1000),
+        packingRuns: existingPackingRuns
       };
 
       if (newRemaining <= 0.05) {
@@ -2803,13 +3201,24 @@ export const createPackage = async (req: Request, res: Response) => {
     const newPackage: any = {
       _id: `pkg_${Date.now()}`,
       outputId,
+      packBatchCode,
       productId: outputId,
-      skuId: syncedSku._id,
-      skuCode: syncedSku.skuCode,
-      skuName: syncedSku.name,
+      skuId: syncedSku?._id,
+      skuCode: syncedSku?.skuCode || (isBulkSack ? `BULK-${sizeStr.toUpperCase()}` : ''),
+      skuName: syncedSku?.name || finalSkuName,
       skuSize: sizeStr,
       skuSizeKg: sizeKg,
-      channel: channel || 'Pending Stage 6 Dispatch',
+      packageFormat: resolvedFormat,
+      containerType: resolvedContainer,
+      ...(isBulkSack
+        ? {
+            sackWeightKg: sizeKg,
+            remainingBulkKg: netPackKg,
+            remainingSacks: packsCount,
+            repackRuns: []
+          }
+        : {}),
+      channel: channel || (isBulkSack ? 'Factory Bulk Storage' : 'Pending Stage 6 Dispatch'),
       totalPacksProduced: packsCount,
       totalFinishedKg: netPackKg,
       netPackedKg: netPackKg,
@@ -2820,7 +3229,7 @@ export const createPackage = async (req: Request, res: Response) => {
       packedBy: packedBy || 'Packing Crew A',
       sourceBatches: sourceBatchesList,
       dispatch: {
-        destination: 'Pending Stage 6 Dispatch',
+        destination: targetWarehouse || (isBulkSack ? 'Factory Bulk Storage' : 'Pending Stage 6 Dispatch'),
         vehicleNo: 'TS 08 UB 4120',
         dispatchedBy: 'Srinivas Rao (Warehouse Incharge)',
         qcInspector: 'Mahesh Varma (QC Lead)',
@@ -2831,7 +3240,7 @@ export const createPackage = async (req: Request, res: Response) => {
         invoiceNo: `INV-KOH-${todayStr}-${String(countToday).padStart(3, '0')}`
       },
       notes: req.body.notes || (sourceBatchesList.length > 1 ? `Multi-powder blend: ${sourceBatchesList.map(s => `${s.batchCode} (${s.quantityUsedKg}kg)`).join(', ')}` : `Single batch output from ${sourceBatchesList[0]?.batchCode}`),
-      warehouse: 'Factory Warehouse',
+      warehouse: targetWarehouse || (isBulkSack ? 'Factory Bulk Storage' : 'Factory Warehouse'),
       availableUnits: packsCount,
       allocatedUnits: 0,
       returnedGoodUnits: 0,
@@ -2842,59 +3251,386 @@ export const createPackage = async (req: Request, res: Response) => {
     if (!memoryStore.packages) memoryStore.packages = [];
     memoryStore.packages.unshift(newPackage);
 
-    deductPackagingSupplyForSku(syncedSku, packsCount, outputId, packedBy || 'Packing Crew A');
+    if (syncedSku) {
+      deductPackagingSupplyForSku(syncedSku, packsCount, outputId, packedBy || 'Packing Crew A');
+      recordStockMovement({
+        type: 'packed_from_factory',
+        skuId: syncedSku._id,
+        skuCode: syncedSku.skuCode,
+        skuName: syncedSku.name,
+        batchCode: sourceBatchesList.map(s => s.batchCode).join(', '),
+        outputId,
+        quantityDelta: packsCount,
+        unit: 'units',
+        balanceAfter: syncedSku.currentStock,
+        actor: packedBy || 'Packing Crew A',
+        note: `Packed +${packsCount} ${syncedSku.name} into Factory Warehouse lot ${outputId}`
+      });
+      void autoSyncShopifyAtpForSkus([syncedSku._id], 'Stage 5 Packing').catch(() => undefined);
+    }
+
     recordStockMovement({
       type: 'powder_deducted',
-      skuId: syncedSku._id,
-      skuCode: syncedSku.skuCode,
+      skuId: syncedSku?._id,
+      skuCode: syncedSku?.skuCode || (isBulkSack ? `BULK-${sizeStr.toUpperCase()}` : ''),
       skuName: produceNames.join(' & '),
       batchCode: sourceBatchesList.map(s => s.batchCode).join(', '),
       outputId,
       quantityDelta: -netPackKg,
       unit: 'kg',
       actor: packedBy || 'Packing Crew A',
-      note: `Deducted ${netPackKg} kg factory powder for ${outputId} (${packsCount} packs)`
+      note: isBulkSack
+        ? `Stored ${netPackKg} kg into ${packsCount} × ${sizeStr} Bulk Sacks (${outputId})`
+        : `Deducted ${netPackKg} kg factory powder for ${outputId} (${packsCount} packs)`
     });
-    recordStockMovement({
-      type: 'packed_from_factory',
-      skuId: syncedSku._id,
-      skuCode: syncedSku.skuCode,
-      skuName: syncedSku.name,
-      batchCode: sourceBatchesList.map(s => s.batchCode).join(', '),
-      outputId,
-      quantityDelta: packsCount,
-      unit: 'units',
-      balanceAfter: syncedSku.currentStock,
-      actor: packedBy || 'Packing Crew A',
-      note: `Packed +${packsCount} ${syncedSku.name} into Factory Warehouse lot ${outputId}`
-    });
-    void autoSyncShopifyAtpForSkus([syncedSku._id], 'Stage 5 Packing').catch(() => undefined);
 
     memoryStore.activityLogs.unshift({
       _id: `log_${Date.now()}`,
       module: 'Production',
-      action: 'package_created',
-      title: `Output Generated: ${outputId} (+${packsCount} ${syncedSku.skuCode})`,
-      description: `Packed ${packsCount} units of ${syncedSku.name} (${sizeStr}) — Admin SKU stock updated to ${syncedSku.currentStock} units; deducted ${netPackKg} kg powder from factory inventory.`,
+      action: isBulkSack ? 'bulk_sack_created' : 'package_created',
+      title: isBulkSack
+        ? `Bulk Sacks Stored: ${outputId} (${packsCount} × ${sizeStr})`
+        : `Output Generated: ${outputId} (+${packsCount} ${syncedSku?.skuCode || sizeStr})`,
+      description: isBulkSack
+        ? `Stored ${netPackKg} kg into ${packsCount} × ${sizeStr} bulk sacks (${packBatchCode}) ready for later repacking into jars/packets.`
+        : `Packed ${packsCount} units of ${syncedSku?.name || finalSkuName} (${sizeStr}) — Admin SKU stock updated to ${syncedSku?.currentStock ?? packsCount} units; deducted ${netPackKg} kg from factory inventory.`,
       entityId: outputId,
       userName: packedBy || 'Packing Crew A',
       timestamp: new Date()
     });
 
-    saveStore();
+    saveStore('packages');
+    saveStore('batches');
+    if (syncedSku) {
+      saveStore('skus');
+      saveStore('utilityStock');
+    }
+    saveStore('activityLogs');
     return res.status(201).json({
       ...newPackage,
+      updatedSku: syncedSku
+        ? {
+            _id: syncedSku._id,
+            skuCode: syncedSku.skuCode,
+            name: syncedSku.name,
+            packWeightGm: syncedSku.packWeightGm,
+            currentStock: syncedSku.currentStock
+          }
+        : null,
+      netPowderDeductedKg: netPackKg
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+// Repack stored Bulk Sack (e.g. 5kg sacks) into Retail Jars / Packets & optionally dispatch to target warehouse
+export const repackBulkPackage = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const {
+      containerType,
+      skuId,
+      skuSize,
+      skuName,
+      numberOfPacks,
+      weightReturnedKg,
+      repackWeightKg,
+      expiryDate,
+      lotNumber,
+      packedBy,
+      targetWarehouse,
+      channel,
+      dispatchImmediately
+    } = req.body;
+
+    if (!memoryStore.packages) memoryStore.packages = [];
+    const bulkPkg = memoryStore.packages.find(
+      p => p._id === id || p.outputId === id || p.packBatchCode === id
+    ) as any;
+
+    if (!bulkPkg) {
+      return res.status(404).json({ error: 'Bulk sack package not found.' });
+    }
+
+    const availableBulkKg = Number(
+      bulkPkg.remainingBulkKg !== undefined ? bulkPkg.remainingBulkKg : bulkPkg.totalFinishedKg || 0
+    );
+    if (availableBulkKg <= 0.05) {
+      return res.status(400).json({ error: `Bulk sack ${bulkPkg.outputId} has 0 kg left to repack.` });
+    }
+
+    const resolvedContainer = String(containerType || 'Jar').trim() || 'Jar';
+    const sizeStr = skuSize || '100g';
+    const sizeKg = parseSizeToKg(sizeStr, 0.1);
+    const packWeightGm = Math.round(sizeKg * 1000);
+    const returnedKg = Math.max(0, Number(weightReturnedKg) || 0);
+
+    const packsCount = Number(numberOfPacks) || (repackWeightKg && sizeKg > 0 ? Math.floor((Number(repackWeightKg) - returnedKg) / sizeKg) : 0);
+    if (!packsCount || packsCount <= 0) {
+      return res.status(400).json({ error: 'Enter a valid number of jars / packets (>= 1) to repack.' });
+    }
+
+    const netRepackKg = parseFloat((packsCount * sizeKg).toFixed(2));
+    if (netRepackKg <= 0) {
+      return res.status(400).json({ error: 'Net repacked weight must be greater than 0 kg.' });
+    }
+    if (netRepackKg > availableBulkKg + 0.05) {
+      return res.status(400).json({
+        error: `Repack requires ${netRepackKg.toFixed(2)} kg, but only ${availableBulkKg.toFixed(2)} kg remains in bulk sack ${bulkPkg.outputId}.`
+      });
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const existingPkgs = memoryStore.packages;
+    let seqNo = existingPkgs.length + 1;
+    let outputId = `OP-${todayStr}-${String(seqNo).padStart(2, '0')}`;
+    while (existingPkgs.some(p => p.outputId === outputId)) {
+      seqNo++;
+      outputId = `OP-${todayStr}-${String(seqNo).padStart(2, '0')}`;
+    }
+
+    const existingRepacks = Array.isArray(bulkPkg.repackRuns) ? bulkPkg.repackRuns.length : 0;
+    const basePackCode = bulkPkg.packBatchCode || bulkPkg.outputId;
+    const childPackBatchCode = `${basePackCode}-R${String(existingRepacks + 1).padStart(2, '0')}`;
+    const generatedLot = (lotNumber || '').trim() || `LOT-${childPackBatchCode}`;
+
+    const produceNames = Array.from(
+      new Set((bulkPkg.sourceBatches || []).map((sb: any) => sb.produce).filter(Boolean))
+    ) as string[];
+    const primaryProduce = produceNames[0] || String(bulkPkg.skuName || 'Produce').replace(/\s*Bulk Sack.*$/i, '').trim() || 'Produce';
+    const isBlend = produceNames.length > 1;
+    const anyPowdered = (bulkPkg.sourceBatches || []).some((sb: any) => Boolean(sb.isPowdered));
+    const defaultChildSkuName = isBlend
+      ? `${produceNames.join(' & ')} Blend ${resolvedContainer} (${sizeStr})`
+      : anyPowdered
+      ? `${primaryProduce} Powder ${resolvedContainer} (${sizeStr})`
+      : `Dehydrated ${primaryProduce} ${resolvedContainer} (${sizeStr})`;
+    const finalSkuName = String(skuName || defaultChildSkuName).trim();
+
+    const syncedSku = syncSkuStockFromPacking({
+      skuId,
+      skuName: finalSkuName,
+      packWeightGm,
+      produceNames: produceNames.length > 0 ? produceNames : [primaryProduce],
+      packsCount,
+      isBlend
+    });
+
+    // Proportionally inherit batch source attribution from the parent bulk sack
+    const bulkOrigKg = Math.max(0.01, Number(bulkPkg.totalFinishedKg || availableBulkKg));
+    const ratio = Math.min(1, netRepackKg / bulkOrigKg);
+    const inheritedSources = (bulkPkg.sourceBatches || []).map((sb: any) => ({
+      batchId: sb.batchId,
+      batchCode: sb.batchCode,
+      produce: sb.produce,
+      batchStartKg: sb.batchStartKg,
+      quantityUsedKg: parseFloat(((Number(sb.quantityUsedKg) || 0) * ratio).toFixed(2)),
+      isPowdered: Boolean(sb.isPowdered),
+      remainingKg: sb.remainingKg
+    }));
+
+    const newRemainingBulkKg = Math.max(0, parseFloat((availableBulkKg - netRepackKg).toFixed(2)));
+    const sackKg = Number(bulkPkg.sackWeightKg || bulkPkg.skuSizeKg || 5);
+    bulkPkg.remainingBulkKg = newRemainingBulkKg;
+    bulkPkg.remainingSacks = sackKg > 0 ? parseFloat((newRemainingBulkKg / sackKg).toFixed(2)) : 0;
+    bulkPkg.availableUnits = newRemainingBulkKg <= 0.05 ? 0 : Math.max(1, Math.ceil(newRemainingBulkKg / (sackKg || 5)));
+
+    const warehouseLabel = String(targetWarehouse || 'Factory Warehouse').trim() || 'Factory Warehouse';
+    const childPkg: any = {
+      _id: `pkg_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      outputId,
+      packBatchCode: childPackBatchCode,
+      productId: outputId,
+      skuId: syncedSku._id,
+      skuCode: syncedSku.skuCode,
+      skuName: syncedSku.name,
+      skuSize: sizeStr,
+      skuSizeKg: sizeKg,
+      packageFormat: 'retail_pack',
+      containerType: resolvedContainer,
+      parentPackageId: bulkPkg._id,
+      parentOutputId: bulkPkg.outputId,
+      parentPackBatchCode: bulkPkg.packBatchCode || bulkPkg.outputId,
+      channel: channel || warehouseLabel,
+      totalPacksProduced: packsCount,
+      totalFinishedKg: netRepackKg,
+      netPackedKg: netRepackKg,
+      weightReturnedKg: returnedKg,
+      lotNumber: generatedLot,
+      expiryDate: expiryDate ? new Date(expiryDate) : bulkPkg.expiryDate,
+      packedAt: new Date(),
+      packedBy: packedBy || 'Repack Station',
+      sourceBatches: inheritedSources,
+      dispatch: {
+        destination: warehouseLabel,
+        vehicleNo: 'TS 08 UB 4120',
+        dispatchedBy: 'Srinivas Rao (Warehouse Incharge)',
+        qcInspector: 'Mahesh Varma (QC Lead)',
+        qcInspectionDate: new Date(),
+        dispatchDate: new Date(),
+        status: 'pending_qc',
+        gatePassNo: `GP-${todayStr}-${String(existingPkgs.length + 1).padStart(3, '0')}`,
+        invoiceNo: `INV-KOH-${todayStr}-${String(existingPkgs.length + 1).padStart(3, '0')}`
+      },
+      notes: `Repacked from Bulk Sack ${bulkPkg.packBatchCode || bulkPkg.outputId} (${netRepackKg} kg → ${packsCount} × ${sizeStr} ${resolvedContainer})`,
+      warehouse: warehouseLabel,
+      availableUnits: packsCount,
+      allocatedUnits: 0,
+      returnedGoodUnits: 0,
+      damagedUnits: 0,
+      createdAt: new Date()
+    };
+
+    if (!Array.isArray(bulkPkg.repackRuns)) bulkPkg.repackRuns = [];
+    bulkPkg.repackRuns.unshift({
+      repackId: `RPK-${Date.now()}`,
+      childPackageId: childPkg._id,
+      childOutputId: outputId,
+      childPackBatchCode,
+      containerType: resolvedContainer,
+      skuName: syncedSku.name,
+      skuSize: sizeStr,
+      packsProduced: packsCount,
+      usedBulkKg: netRepackKg,
+      leftBulkKg: newRemainingBulkKg,
+      targetWarehouse: warehouseLabel,
+      repackedAt: new Date().toISOString(),
+      repackedBy: packedBy || 'Repack Station'
+    });
+
+    memoryStore.packages.unshift(childPkg);
+    deductPackagingSupplyForSku(syncedSku, packsCount, outputId, packedBy || 'Repack Station');
+
+    recordStockMovement({
+      type: 'packed_from_factory',
+      skuId: syncedSku._id,
+      skuCode: syncedSku.skuCode,
+      skuName: syncedSku.name,
+      batchCode: childPackBatchCode,
+      outputId,
+      quantityDelta: packsCount,
+      unit: 'units',
+      balanceAfter: syncedSku.currentStock,
+      actor: packedBy || 'Repack Station',
+      note: `Repacked ${packsCount} ${resolvedContainer}s (${sizeStr}) using ${netRepackKg} kg from Bulk Sack ${bulkPkg.outputId}`
+    });
+    void autoSyncShopifyAtpForSkus([syncedSku._id], 'Bulk Sack Repack').catch(() => undefined);
+
+    if (dispatchImmediately && targetWarehouse && targetWarehouse !== 'Factory Warehouse') {
+      executePackageWarehouseDispatch({
+        pkg: childPkg,
+        targetWarehouse,
+        channel: channel || targetWarehouse,
+        destination: targetWarehouse,
+        quantity: packsCount,
+        dispatchedBy: packedBy || 'Repack Station',
+        notes: `Immediate dispatch after repacking from ${bulkPkg.outputId}`
+      });
+    }
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'bulk_repacked',
+      title: `Bulk Repacked: ${bulkPkg.outputId} → ${childPackBatchCode} (+${packsCount} ${resolvedContainer}s)`,
+      description: `Repacked ${netRepackKg} kg from ${bulkPkg.packBatchCode || bulkPkg.outputId} into ${packsCount} × ${sizeStr} ${resolvedContainer} (${syncedSku.name}). Remaining in bulk sack: ${newRemainingBulkKg} kg.`,
+      entityId: outputId,
+      userName: packedBy || 'Repack Station',
+      timestamp: new Date()
+    });
+
+    saveStore('packages');
+    saveStore('skus');
+    saveStore('utilityStock');
+    saveStore('activityLogs');
+    return res.status(201).json({
+      success: true,
+      package: childPkg,
+      parentBulkPackage: {
+        _id: bulkPkg._id,
+        outputId: bulkPkg.outputId,
+        packBatchCode: bulkPkg.packBatchCode,
+        remainingBulkKg: bulkPkg.remainingBulkKg,
+        remainingSacks: bulkPkg.remainingSacks,
+        repackRuns: bulkPkg.repackRuns
+      },
       updatedSku: {
         _id: syncedSku._id,
         skuCode: syncedSku.skuCode,
         name: syncedSku.name,
         packWeightGm: syncedSku.packWeightGm,
         currentStock: syncedSku.currentStock
-      },
-      netPowderDeductedKg: netPackKg
+      }
     });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
+  }
+};
+
+// Dispatch a finished package (Retail Jar/Packet OR Bulk Sack) directly to its respective warehouse
+export const dispatchPackageToWarehouse = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const {
+      targetWarehouse,
+      channel,
+      destination,
+      quantity,
+      vehicleNo,
+      qcInspector,
+      qualitySignOff,
+      dispatchedBy,
+      notes
+    } = req.body;
+
+    if (!memoryStore.packages) memoryStore.packages = [];
+    const pkg = memoryStore.packages.find(
+      p => p._id === id || p.outputId === id || p.packBatchCode === id
+    ) as any;
+
+    if (!pkg) {
+      return res.status(404).json({ error: 'Package output not found.' });
+    }
+    if (!targetWarehouse && !destination) {
+      return res.status(400).json({ error: 'Please select a target warehouse or destination.' });
+    }
+
+    const result = executePackageWarehouseDispatch({
+      pkg,
+      targetWarehouse: targetWarehouse || destination,
+      channel,
+      destination,
+      quantity,
+      vehicleNo,
+      qcInspector,
+      qualitySignOff,
+      dispatchedBy,
+      notes
+    });
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'package_dispatched',
+      title: `Package Dispatched: ${pkg.packBatchCode || pkg.outputId} → ${result.destination}`,
+      description: `Dispatched ${result.dispatchQty} ${pkg.packageFormat === 'bulk_sack' ? 'sacks' : 'units'} of ${pkg.skuName} to ${result.destination}.`,
+      entityId: pkg.outputId,
+      userName: dispatchedBy || 'Warehouse Incharge',
+      timestamp: new Date()
+    });
+
+    saveStore('packages');
+    saveStore('activityLogs');
+
+    return res.json({
+      success: true,
+      package: pkg,
+      dispatchedQuantity: result.dispatchQty,
+      destination: result.destination
+    });
+  } catch (error: any) {
+    return res.status(400).json({ error: error.message });
   }
 };
 
@@ -2908,10 +3644,30 @@ export const deletePackage = async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Package output not found' });
     }
 
-    const removed = memoryStore.packages.splice(idx, 1)[0];
+    const targetPkg = memoryStore.packages[idx] as any;
+    if (Array.isArray(targetPkg.repackRuns) && targetPkg.repackRuns.length > 0) {
+      return res.status(400).json({
+        error: `Bulk sack ${targetPkg.outputId} already has repacked jar/packet packages. Delete child repacks first.`
+      });
+    }
 
-    // Restore deducted powder back to source batches
-    if (Array.isArray(removed.sourceBatches)) {
+    const removed = memoryStore.packages.splice(idx, 1)[0] as any;
+
+    if (removed.parentPackageId) {
+      // Restore repacked kg back to the parent bulk sack instead of parent batch powder
+      const parentBulk = memoryStore.packages.find((p: any) => p._id === removed.parentPackageId || p.outputId === removed.parentOutputId) as any;
+      if (parentBulk) {
+        const restoreKg = Number(removed.netPackedKg || removed.totalFinishedKg || 0);
+        const sackKg = Number(parentBulk.sackWeightKg || parentBulk.skuSizeKg || 5);
+        parentBulk.remainingBulkKg = parseFloat(((Number(parentBulk.remainingBulkKg) || 0) + restoreKg).toFixed(2));
+        parentBulk.remainingSacks = sackKg > 0 ? parseFloat((parentBulk.remainingBulkKg / sackKg).toFixed(2)) : 0;
+        parentBulk.availableUnits = sackKg > 0 ? Math.max(1, Math.ceil(parentBulk.remainingBulkKg / sackKg)) : 1;
+        if (Array.isArray(parentBulk.repackRuns)) {
+          parentBulk.repackRuns = parentBulk.repackRuns.filter((r: any) => r.childOutputId !== removed.outputId);
+        }
+      }
+    } else if (Array.isArray(removed.sourceBatches)) {
+      // Restore deducted powder back to source batches
       removed.sourceBatches.forEach((sb: any) => {
         const b = memoryStore.batches.find(batch => batch._id === sb.batchId || batch.batchCode === sb.batchCode);
         if (b) {
@@ -2973,22 +3729,24 @@ export const getProductTrace = async (req: Request, res: Response) => {
     const farmers = memoryStore.farmers || [];
     const compliance = memoryStore.complianceTests || [];
 
-    // Find package or matching batch
-    let pkg = packages.find(p =>
-      p.outputId.toLowerCase() === query ||
-      p.productId.toLowerCase() === query ||
-      p.lotNumber.toLowerCase() === query ||
-      p._id.toLowerCase() === query
+    // Find package or matching batch (supports Output ID, Pack Sub-Batch ID, Parent Batch Code, Lot #, or RM ID)
+    let pkg: any = packages.find((p: any) =>
+      (p.outputId || '').toLowerCase() === query ||
+      (p.packBatchCode || '').toLowerCase() === query ||
+      (p.productId || '').toLowerCase() === query ||
+      (p.lotNumber || '').toLowerCase() === query ||
+      (p._id || '').toLowerCase() === query
     );
 
     let contributingBatches: any[] = [];
+    let childPackages: any[] = [];
 
     if (pkg) {
       const activePkg = pkg;
-      const bCodes = activePkg.sourceBatches.map(sb => sb.batchCode);
+      const bCodes = (activePkg.sourceBatches || []).map((sb: any) => sb.batchCode);
       contributingBatches = batches.filter(b => bCodes.includes(b.batchCode));
-      if (contributingBatches.length === 0 && activePkg.sourceBatches.length > 0) {
-        contributingBatches = activePkg.sourceBatches.map(sb => ({
+      if (contributingBatches.length === 0 && (activePkg.sourceBatches || []).length > 0) {
+        contributingBatches = activePkg.sourceBatches.map((sb: any) => ({
           batchCode: sb.batchCode,
           produce: sb.produce,
           currentStage: 'completed',
@@ -2997,46 +3755,64 @@ export const getProductTrace = async (req: Request, res: Response) => {
           packing: { outputId: activePkg.outputId, skuName: activePkg.skuName, packWeightGm: activePkg.skuSizeKg * 1000 }
         }));
       }
+      childPackages = packages.filter((p: any) =>
+        Array.isArray(p.sourceBatches) && p.sourceBatches.some((sb: any) => bCodes.includes(sb.batchCode))
+      );
     } else {
-      // Direct lookup by Batch Code
-      const foundBatch = batches.find(b => b.batchCode.toLowerCase() === query || b._id.toLowerCase() === query);
+      // Direct lookup by Parent Batch Code (or RM ID)
+      let foundBatch = batches.find(b => b.batchCode.toLowerCase() === query || b._id.toLowerCase() === query);
+      if (!foundBatch) {
+        const foundRec = receipts.find(r => r.rmId.toLowerCase() === query || r._id.toLowerCase() === query);
+        if (foundRec) {
+          foundBatch = batches.find(b => Array.isArray(b.rmIds) && b.rmIds.includes(foundRec.rmId));
+        }
+      }
       if (foundBatch) {
         contributingBatches = [foundBatch];
-        pkg = {
-          _id: `pkg_${foundBatch.batchCode}`,
-          outputId: foundBatch.packing?.outputId || `OP-${foundBatch.batchCode}`,
-          productId: foundBatch.packing?.outputId || foundBatch.batchCode,
-          skuName: foundBatch.packing?.skuName || `${foundBatch.produce} Dehydrated Produce`,
-          skuSize: foundBatch.packing?.packWeightGm ? `${foundBatch.packing.packWeightGm / 1000}kg` : '2kg',
-          skuSizeKg: (foundBatch.packing?.packWeightGm || 2000) / 1000,
-          channel: foundBatch.dispatch?.channel || foundBatch.packing?.channel || 'B2C (Retail / D2C)',
-          totalPacksProduced: foundBatch.packing?.totalPacksProduced || 100,
-          totalFinishedKg: foundBatch.totalFinishedKg || 10,
-          weightReturnedKg: 0,
-          lotNumber: foundBatch.packing?.lotNumber || `LOT-${foundBatch.batchCode.slice(-4)}`,
-          expiryDate: foundBatch.packing?.bestBefore || new Date(Date.now() + 730 * 24 * 60 * 60 * 1000),
-          packedAt: foundBatch.packing?.packedAt || foundBatch.createdAt,
-          packedBy: foundBatch.packing?.packedBy || 'Packing Crew A',
-          sourceBatches: [{
-            batchCode: foundBatch.batchCode,
-            produce: foundBatch.produce,
-            quantityUsedKg: foundBatch.totalFinishedKg || 10,
-            isPowdered: !!foundBatch.powdering?.isPowdered,
-            remainingKg: 0
-          }],
-          dispatch: {
-            destination: foundBatch.dispatch?.destination || 'D2C Central Fulfillment Center (Shiprocket Hub)',
-            vehicleNo: foundBatch.dispatch?.vehicleNo || 'TS 08 UB 4120',
-            dispatchedBy: 'Srinivas Rao (Warehouse Incharge)',
-            qcInspector: foundBatch.dispatch?.qcInspector || 'Mahesh Varma (QA Lead)',
-            qcInspectionDate: foundBatch.dispatch?.qcInspectionDate || new Date(),
-            dispatchDate: foundBatch.dispatch?.dispatchDate || new Date(),
-            status: (foundBatch.dispatch?.status as any) || 'delivered',
-            gatePassNo: 'GP-20261013-004',
-            invoiceNo: 'INV-KOH-2610-092'
-          },
-          createdAt: foundBatch.createdAt
-        };
+        childPackages = packages.filter((p: any) =>
+          Array.isArray(p.sourceBatches) &&
+          p.sourceBatches.some((sb: any) => sb.batchCode === foundBatch!.batchCode || sb.batchId === foundBatch!._id)
+        );
+        if (childPackages.length > 0) {
+          pkg = childPackages[0];
+        } else {
+          pkg = {
+            _id: `pkg_${foundBatch.batchCode}`,
+            outputId: foundBatch.packing?.outputId || `OP-${foundBatch.batchCode}`,
+            packBatchCode: `${foundBatch.batchCode}-P01`,
+            productId: foundBatch.packing?.outputId || foundBatch.batchCode,
+            skuName: foundBatch.packing?.skuName || `${foundBatch.produce} Dehydrated Produce`,
+            skuSize: foundBatch.packing?.packWeightGm ? `${foundBatch.packing.packWeightGm / 1000}kg` : '2kg',
+            skuSizeKg: (foundBatch.packing?.packWeightGm || 2000) / 1000,
+            channel: foundBatch.dispatch?.channel || foundBatch.packing?.channel || 'B2C (Retail / D2C)',
+            totalPacksProduced: foundBatch.packing?.totalPacksProduced || 100,
+            totalFinishedKg: foundBatch.totalFinishedKg || 10,
+            weightReturnedKg: 0,
+            lotNumber: foundBatch.packing?.lotNumber || `LOT-${foundBatch.batchCode.slice(-4)}`,
+            expiryDate: foundBatch.packing?.bestBefore || new Date(Date.now() + 730 * 24 * 60 * 60 * 1000),
+            packedAt: foundBatch.packing?.packedAt || foundBatch.createdAt,
+            packedBy: foundBatch.packing?.packedBy || 'Packing Crew A',
+            sourceBatches: [{
+              batchCode: foundBatch.batchCode,
+              produce: foundBatch.produce,
+              quantityUsedKg: foundBatch.totalFinishedKg || 10,
+              isPowdered: !!foundBatch.powdering?.isPowdered,
+              remainingKg: foundBatch.remainingKg ?? 0
+            }],
+            dispatch: {
+              destination: foundBatch.dispatch?.destination || 'D2C Central Fulfillment Center (Shiprocket Hub)',
+              vehicleNo: foundBatch.dispatch?.vehicleNo || 'TS 08 UB 4120',
+              dispatchedBy: 'Srinivas Rao (Warehouse Incharge)',
+              qcInspector: foundBatch.dispatch?.qcInspector || 'Mahesh Varma (QA Lead)',
+              qcInspectionDate: foundBatch.dispatch?.qcInspectionDate || new Date(),
+              dispatchDate: foundBatch.dispatch?.dispatchDate || new Date(),
+              status: (foundBatch.dispatch?.status as any) || 'delivered',
+              gatePassNo: 'GP-20261013-004',
+              invoiceNo: 'INV-KOH-2610-092'
+            },
+            createdAt: foundBatch.createdAt
+          };
+        }
       }
     }
 
@@ -3158,9 +3934,30 @@ export const getProductTrace = async (req: Request, res: Response) => {
           powderedAt: b.powdering?.powderedAt || new Date(new Date(b.createdAt).getTime() + 20 * 3600000),
           operator: b.powdering?.operator || 'Praveen Kumar (Milling Tech)',
           notes: b.powdering?.notes || 'Cold air jacket milling with air classification.'
-        }
+        },
+        packingRuns: b.packing?.packingRuns || [],
+        dehydrationRuns: b.dehydration?.runs || [],
+        remainingUnpackedKg: typeof b.remainingKg === 'number' ? b.remainingKg : Math.max(0, (b.powdering?.powderedWeightKg || 0) - (b.packing?.totalFinishedKg || 0))
       };
     });
+
+    const matchCodesSet = new Set<string>([
+      pkg.outputId,
+      pkg.packBatchCode || '',
+      pkg.lotNumber,
+      ...contributingBatches.map(b => b.batchCode),
+      ...childPackages.map(c => c.outputId),
+      ...childPackages.map(c => c.packBatchCode || '')
+    ].filter(Boolean).map(x => x.toLowerCase()));
+
+    const downstreamOrders = (memoryStore.retailOrders || []).filter(o =>
+      (o.batchAllocations || []).some(a =>
+        matchCodesSet.has((a.outputId || '').toLowerCase()) ||
+        matchCodesSet.has((a.batchCode || '').toLowerCase()) ||
+        matchCodesSet.has(((a as any).packBatchCode || '').toLowerCase()) ||
+        (a.sourceBatchCodes || []).some(c => matchCodesSet.has(c.toLowerCase()))
+      )
+    );
 
     const linkedTest = compliance.find(c => c.batchCode === contributingBatches[0]?.batchCode) || compliance[0] || {
       _id: 'cmp_eurofins_default',
@@ -3184,10 +3981,13 @@ export const getProductTrace = async (req: Request, res: Response) => {
       success: true,
       query,
       package: pkg,
+      childPackages,
+      downstreamOrders,
       batches: batchLineage,
       compliance: linkedTest,
       summary: {
         productId: pkg.outputId || pkg.productId,
+        packBatchCode: pkg.packBatchCode || pkg.sourceBatches?.[0]?.batchCode || pkg.outputId,
         skuName: pkg.skuName,
         skuSize: pkg.skuSize,
         skuSizeKg: pkg.skuSizeKg,
