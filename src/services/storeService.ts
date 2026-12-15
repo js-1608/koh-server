@@ -326,6 +326,10 @@ export interface IStorePackage {
   packageFormat?: 'bulk_sack' | 'retail_pack';
   containerType?: string;
   sackWeightKg?: number;
+  sackIndex?: number;
+  totalSacksInGroup?: number;
+  bulkGroupId?: string;
+  sackStatus?: 'available' | 'in_progress' | 'completed';
   remainingBulkKg?: number;
   remainingSacks?: number;
   parentPackageId?: string;
