@@ -222,6 +222,10 @@ export interface IStoreBatch {
   powdering: {
     isPowdered: boolean;
     skipped?: boolean;
+    startWeightKg?: number;
+    totalUsedKg?: number;
+    remainingToPowderKg?: number;
+    pendingClaimKg?: number;
     preSievedWeightKg: number;
     powderedWeightKg: number;
     meshSize: string;
@@ -231,6 +235,22 @@ export interface IStoreBatch {
     powderedAt?: Date;
     operator?: string;
     notes?: string;
+    runs?: Array<{
+      runId: string;
+      runNumber: number;
+      mode: 'powdering' | 'packaging';
+      batchStartWeightKg: number;
+      availableBeforeKg: number;
+      usedDryWeightKg: number;
+      powderedOutputKg: number;
+      lossWeightKg: number;
+      leftDryWeightKg: number;
+      yieldPercent: number;
+      meshSize: string;
+      sievingStartedAt?: string;
+      powderedAt?: string;
+      notes?: string;
+    }>;
   };
   packing: {
     outputId: string;
