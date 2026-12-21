@@ -32,6 +32,13 @@ export interface IDehydrationStage {
 
 export interface IPowderingStage {
   isPowdered: boolean;
+  skipped?: boolean;
+  startWeightKg?: number;
+  totalUsedKg?: number;
+  remainingToPowderKg?: number;
+  pendingClaimKg?: number;
+  powderedAvailableKg?: number;
+  dehydratedAvailableKg?: number;
   preSievedWeightKg: number;
   powderedWeightKg: number;
   meshSize: string;
@@ -41,6 +48,7 @@ export interface IPowderingStage {
   powderedAt?: Date;
   operator?: string;
   notes?: string;
+  runs?: any[];
 }
 
 export interface IPackingStage {
@@ -189,6 +197,13 @@ const ProductionBatchSchema = new Schema<IProductionBatch>({
   },
   powdering: {
     isPowdered: { type: Boolean, default: false },
+    skipped: { type: Boolean, default: false },
+    startWeightKg: { type: Number, default: 0 },
+    totalUsedKg: { type: Number, default: 0 },
+    remainingToPowderKg: { type: Number },
+    pendingClaimKg: { type: Number, default: 0 },
+    powderedAvailableKg: { type: Number },
+    dehydratedAvailableKg: { type: Number },
     preSievedWeightKg: { type: Number, default: 0 },
     powderedWeightKg: { type: Number, default: 0 },
     meshSize: { type: String, default: '80 Mesh' },
@@ -197,7 +212,8 @@ const ProductionBatchSchema = new Schema<IProductionBatch>({
     sievingStartedAt: { type: Date },
     powderedAt: { type: Date },
     operator: { type: String },
-    notes: { type: String }
+    notes: { type: String },
+    runs: [{ type: Schema.Types.Mixed }]
   },
   packing: {
     outputId: { type: String, default: '' },

@@ -101,15 +101,10 @@ export const getProductionStats = async (req: Request, res: Response) => {
     const awaitingPowdering = batches.filter(
       b => (getBatchRemainingPowderingKg(b) > 0.1 || Number(b.powdering?.pendingClaimKg || 0) > 0.05) && b.status === 'active' && !b.isCombinedInto
     ).length;
-    const readyToPack = batches.filter(b => (
-      (
-        b.powdering?.isPowdered === true ||
-        b.powdering?.skipped === true ||
-        b.currentStage === 'packing' ||
-        (!b.powdering?.claimedForPowdering && (b.dehydration?.postDryWeightKg || 0) > 0)
-      ) &&
-      getBatchAvailablePowderKg(b) > 0.05
-    ) && b.status === 'active' && !b.isCombinedInto && !b.dispatch?.dispatched).length;
+    const readyToPack = batches.filter(b => {
+      const bd = getBatchPackBreakdown(b);
+      return bd.totalKg > 0.05 && b.status === 'active' && !b.isCombinedInto && !b.dispatch?.dispatched;
+    }).length;
     const awaitingDispatch = batches.filter(b => (b.currentStage === 'dispatch' || (b.packing?.totalPacksProduced > 0)) && b.dispatch?.status !== 'delivered' && !b.dispatch?.dispatched && b.currentStage !== 'completed').length;
 
     return res.json({
@@ -647,7 +642,8 @@ export const enrichBatchWithFarmerAndWeek = (b: any) => {
     linkedReceipts,
     childPackages,
     downstreamOrders,
-    historyEvents
+    historyEvents,
+    packBreakdown: getBatchPackBreakdown(b)
   };
 };
 
@@ -1140,6 +1136,13 @@ export const updateBatchStage = async (req: Request, res: Response) => {
         if (hasMilledInStage4) {
           const prevPowderedOut = Number(batch.powdering?.powderedWeightKg || 0);
           const nextPowderedOut = parseFloat((prevPowderedOut + postDry).toFixed(2));
+          const prevPowAvail = typeof batch.powdering?.powderedAvailableKg === 'number'
+            ? batch.powdering.powderedAvailableKg
+            : getBatchPackBreakdown(batch).powderedKg;
+          const prevDehydAvail = typeof batch.powdering?.dehydratedAvailableKg === 'number'
+            ? batch.powdering.dehydratedAvailableKg
+            : getBatchPackBreakdown(batch).dehydratedKg;
+          const nextDehydAvail = parseFloat((prevDehydAvail + postDry).toFixed(2));
           batch.powdering.isPowdered = true;
           batch.powdering.skipped = false;
           batch.powdering.startWeightKg = cumulativePostDry;
@@ -1149,9 +1152,12 @@ export const updateBatchStage = async (req: Request, res: Response) => {
             parseFloat((cumulativePostDry - batch.powdering.totalUsedKg - pendingClaimInStage4Kg).toFixed(2))
           );
           batch.powdering.powderedWeightKg = nextPowderedOut;
+          batch.powdering.powderedAvailableKg = prevPowAvail;
+          batch.powdering.dehydratedAvailableKg = nextDehydAvail;
           batch.totalFinishedKg = nextPowderedOut;
-          batch.remainingKg = Math.max(0, parseFloat((nextPowderedOut - prevPackedKg).toFixed(2)));
+          batch.remainingKg = parseFloat((prevPowAvail + nextDehydAvail).toFixed(2));
         } else {
+          const netDehyd = Math.max(0, parseFloat((cumulativePostDry - prevPackedKg).toFixed(2)));
           batch.powdering.isPowdered = false;
           batch.powdering.skipped = true;
           batch.powdering.startWeightKg = cumulativePostDry;
@@ -1159,9 +1165,11 @@ export const updateBatchStage = async (req: Request, res: Response) => {
           batch.powdering.remainingToPowderKg = 0;
           batch.powdering.powderedWeightKg = cumulativePostDry;
           batch.powdering.preSievedWeightKg = cumulativePostDry;
+          batch.powdering.powderedAvailableKg = 0;
+          batch.powdering.dehydratedAvailableKg = netDehyd;
           batch.powdering.meshSize = 'Unmilled / Direct Pack';
           batch.totalFinishedKg = cumulativePostDry;
-          batch.remainingKg = Math.max(0, parseFloat((cumulativePostDry - prevPackedKg).toFixed(2)));
+          batch.remainingKg = netDehyd;
         }
       } else {
         batch.powdering.skipped = false;
@@ -1176,13 +1184,26 @@ export const updateBatchStage = async (req: Request, res: Response) => {
           : cumulativePostDry;
 
         if (hasMilledInStage4) {
+          const prevPowAvail = typeof batch.powdering?.powderedAvailableKg === 'number'
+            ? batch.powdering.powderedAvailableKg
+            : getBatchPackBreakdown(batch).powderedKg;
+          const prevDehydAvail = typeof batch.powdering?.dehydratedAvailableKg === 'number'
+            ? batch.powdering.dehydratedAvailableKg
+            : getBatchPackBreakdown(batch).dehydratedKg;
           const outKg = Number(batch.powdering?.powderedWeightKg || 0);
+          batch.powdering.powderedAvailableKg = prevPowAvail;
+          batch.powdering.dehydratedAvailableKg = prevDehydAvail;
           batch.totalFinishedKg = outKg;
-          batch.remainingKg = Math.max(0, parseFloat((outKg - prevPackedKg).toFixed(2)));
+          batch.remainingKg = parseFloat((prevPowAvail + prevDehydAvail).toFixed(2));
         } else {
+          if (typeof batch.powdering?.dehydratedAvailableKg === 'number') {
+            batch.powdering.dehydratedAvailableKg = parseFloat((batch.powdering.dehydratedAvailableKg + postDry).toFixed(2));
+          }
           batch.powdering.powderedWeightKg = cumulativePostDry;
           batch.totalFinishedKg = cumulativePostDry;
-          batch.remainingKg = Math.max(0, parseFloat((cumulativePostDry - prevPackedKg).toFixed(2)));
+          batch.remainingKg = typeof batch.powdering?.dehydratedAvailableKg === 'number'
+            ? batch.powdering.dehydratedAvailableKg
+            : Math.max(0, parseFloat((cumulativePostDry - prevPackedKg).toFixed(2)));
         }
       }
 
@@ -1232,7 +1253,21 @@ export const updateBatchStage = async (req: Request, res: Response) => {
         notes: stageData.remarks || stageData.notes || ''
       });
 
-      const prevPackedKg = Number(batch.packing?.totalFinishedKg || 0);
+      const hasTrackedStage4 = existingRuns.length > 1 || typeof batch.powdering?.powderedAvailableKg === 'number';
+      const prevPowAvail = hasTrackedStage4
+        ? (typeof batch.powdering?.powderedAvailableKg === 'number'
+            ? batch.powdering.powderedAvailableKg
+            : getBatchPackBreakdown(batch).powderedKg)
+        : 0;
+      const prevDehydAvail = hasTrackedStage4
+        ? (typeof batch.powdering?.dehydratedAvailableKg === 'number'
+            ? batch.powdering.dehydratedAvailableKg
+            : getBatchPackBreakdown(batch).dehydratedKg)
+        : 0;
+      const nextPowAvail = skipped ? prevPowAvail : parseFloat((prevPowAvail + runOutKg).toFixed(2));
+      const nextDehydAvail = skipped ? parseFloat((prevDehydAvail + runOutKg).toFixed(2)) : prevDehydAvail;
+      const nextTotalRem = parseFloat((nextPowAvail + nextDehydAvail).toFixed(2));
+
       batch.powdering = {
         ...batch.powdering,
         ...stageData,
@@ -1245,12 +1280,14 @@ export const updateBatchStage = async (req: Request, res: Response) => {
         claimedForPowdering: false,
         preSievedWeightKg: newTotalUsedDry,
         powderedWeightKg: cumulativeOutKg,
+        powderedAvailableKg: nextPowAvail,
+        dehydratedAvailableKg: nextDehydAvail,
         lossWeightKg: cumulativeLossKg,
         powderedAt: isPowdered ? (stageData.powderedAt || new Date()) : batch.powdering?.powderedAt,
         runs: existingRuns
       };
       batch.totalFinishedKg = cumulativeOutKg;
-      batch.remainingKg = Math.max(0, parseFloat((cumulativeOutKg - prevPackedKg).toFixed(2)));
+      batch.remainingKg = nextTotalRem;
       batch.currentStage = resolveActiveBatchStage(batch);
       saveStore('batches');
     } else if (stage === 'packing' && stageData) {
@@ -1693,6 +1730,49 @@ export const getBatchAvailablePowderKg = (b: any): number => {
   return Math.max(0, parseFloat((isNaN(rawRemaining) ? 0 : rawRemaining).toFixed(2)));
 };
 
+export const getBatchPackBreakdown = (b: any): { powderedKg: number; dehydratedKg: number; totalKg: number } => {
+  if (!b) return { powderedKg: 0, dehydratedKg: 0, totalKg: 0 };
+  const pow = b.powdering || {};
+  const hasExplicitBuckets =
+    typeof pow.powderedAvailableKg === 'number' || typeof pow.dehydratedAvailableKg === 'number';
+  if (hasExplicitBuckets) {
+    const powderedKg = Math.max(0, parseFloat((Number(pow.powderedAvailableKg) || 0).toFixed(2)));
+    const dehydratedKg = Math.max(0, parseFloat((Number(pow.dehydratedAvailableKg) || 0).toFixed(2)));
+    return {
+      powderedKg,
+      dehydratedKg,
+      totalKg: parseFloat((powderedKg + dehydratedKg).toFixed(2))
+    };
+  }
+
+  const totalAvail = getBatchAvailablePowderKg(b);
+  const runs: any[] = Array.isArray(pow.runs) ? pow.runs : [];
+  if (runs.length > 0) {
+    const milledIn = runs.filter(r => r.mode !== 'packaging').reduce((s, r) => s + (Number(r.powderedOutputKg) || 0), 0);
+    const directIn = runs.filter(r => r.mode === 'packaging').reduce((s, r) => s + (Number(r.powderedOutputKg) || 0), 0);
+    const packingRuns: any[] = Array.isArray(b.packing?.packingRuns) ? b.packing.packingRuns : [];
+    const milledPacked = packingRuns
+      .filter(r => (r.materialForm ? r.materialForm === 'powdered' : r.isPowdered !== false))
+      .reduce((s, r) => s + (Number(r.usedPowderKg) || 0), 0);
+    const directPacked = packingRuns
+      .filter(r => r.materialForm === 'dehydrated' || r.isPowdered === false)
+      .reduce((s, r) => s + (Number(r.usedPowderKg) || 0), 0);
+    const powderedKg = Math.max(0, parseFloat((milledIn - milledPacked).toFixed(2)));
+    const dehydratedKg = Math.max(0, parseFloat((directIn - directPacked).toFixed(2)));
+    if (powderedKg + dehydratedKg > 0.01) {
+      return { powderedKg, dehydratedKg, totalKg: parseFloat((powderedKg + dehydratedKg).toFixed(2)) };
+    }
+  }
+
+  if (pow.isPowdered) {
+    return { powderedKg: totalAvail, dehydratedKg: 0, totalKg: totalAvail };
+  }
+  if (pow.claimedForPowdering && Number(pow.pendingClaimKg || 0) > 0.05) {
+    return { powderedKg: 0, dehydratedKg: 0, totalKg: 0 };
+  }
+  return { powderedKg: 0, dehydratedKg: totalAvail, totalKg: totalAvail };
+};
+
 const normalizeProduceName = (val: string): string =>
   String(val || '')
     .toLowerCase()
@@ -1734,9 +1814,15 @@ export const syncSkuStockFromPacking = ({
 
   if (!matchedSku) {
     const targetNorm = normalizeProduceName(produceLabel);
+    const wantsDehydrated = /\bdehydrated|chips|flakes|whole\b/i.test(cleanName);
+    const wantsPowder = /\bpowder\b/i.test(cleanName);
     matchedSku = memoryStore.skus.find(s => {
       const sWeight = Math.round(Number(s.packWeightGm) || 0);
       if (Math.abs(sWeight - cleanWeightGm) > 2) return false;
+      const existingName = String(s.name || '');
+      const existingIsDehydrated = /\bdehydrated|chips|flakes|whole\b/i.test(existingName);
+      if (wantsDehydrated && !existingIsDehydrated) return false;
+      if (wantsPowder && existingIsDehydrated) return false;
       const srcNorm = normalizeProduceName(s.produceSource || '');
       const nameNorm = normalizeProduceName(s.name || '');
       return (
@@ -1815,42 +1901,63 @@ export const getInventory = async (req: Request, res: Response) => {
       b => b.status === 'active' && b.currentStage !== 'completed' && !b.isCombinedInto
     );
 
-    // Available powdered OR direct-pack dehydrated stock remaining in Factory after packing/blending deductions
-    const availablePowderStock = memoryStore.batches
+    // Available powdered AND direct-pack dehydrated stock remaining in Factory after packing/blending deductions
+    const availablePowderStock: any[] = [];
+    memoryStore.batches
       .filter(b => {
-        const packReady = Boolean(
-          b.powdering?.isPowdered ||
-          b.powdering?.skipped ||
-          b.currentStage === 'packing' ||
-          (!b.powdering?.claimedForPowdering && (b.dehydration?.postDryWeightKg || 0) > 0)
-        );
-        if (!packReady) return false;
         if (b.currentStage === 'completed' || b.status === 'completed' || b.isCombinedInto || b.dispatch?.dispatched) {
           return false;
         }
-        return getBatchAvailablePowderKg(b) > 0.01;
+        return getBatchPackBreakdown(b).totalKg > 0.01;
       })
-      .map(b => {
-        const availableKg = getBatchAvailablePowderKg(b);
-        const isPowdered = Boolean(b.powdering?.isPowdered);
-        const initialPowderedKg = Number(b.powdering?.powderedWeightKg ?? b.dehydration?.postDryWeightKg ?? b.totalFinishedKg ?? availableKg) || availableKg;
-        const consumedKg = Math.max(0, parseFloat((initialPowderedKg - availableKg).toFixed(2)));
-        return {
-          _id: b._id,
-          batchCode: b.batchCode,
-          produce: b.produce,
-          farmerName: b.farmerName || '',
-          isPowdered,
-          meshSize: isPowdered ? (b.powdering?.meshSize || '80 Mesh') : 'Unmilled (Direct Pack)',
-          currentStage: b.currentStage,
-          initialPowderedKg,
-          consumedKg,
-          availableKg,
-          notes: b.powdering?.notes || b.sorting?.notes || '',
-          powderedAt: b.powdering?.powderedAt || b.dehydration?.completedAt || b.createdAt
-        };
-      })
-      .sort((a, b) => new Date(a.powderedAt || 0).getTime() - new Date(b.powderedAt || 0).getTime());
+      .forEach(b => {
+        const { powderedKg, dehydratedKg } = getBatchPackBreakdown(b);
+        const bothExist = powderedKg > 0.01 && dehydratedKg > 0.01;
+        const runs: any[] = Array.isArray(b.powdering?.runs) ? b.powdering.runs : [];
+        const milledInitial = runs.filter(r => r.mode !== 'packaging').reduce((s, r) => s + (Number(r.powderedOutputKg) || 0), 0)
+          || Number(b.powdering?.powderedWeightKg || powderedKg);
+        const directInitial = runs.filter(r => r.mode === 'packaging').reduce((s, r) => s + (Number(r.powderedOutputKg) || 0), 0)
+          || Number(b.dehydration?.postDryWeightKg || dehydratedKg);
+
+        if (powderedKg > 0.01) {
+          availablePowderStock.push({
+            _id: bothExist ? `${b._id}::powdered` : b._id,
+            batchId: b._id,
+            batchCode: b.batchCode,
+            produce: b.produce,
+            farmerName: b.farmerName || '',
+            materialForm: 'powdered',
+            isPowdered: true,
+            meshSize: b.powdering?.meshSize || '80 Mesh',
+            currentStage: b.currentStage,
+            initialPowderedKg: milledInitial,
+            consumedKg: Math.max(0, parseFloat((milledInitial - powderedKg).toFixed(2))),
+            availableKg: powderedKg,
+            notes: b.powdering?.notes || b.sorting?.notes || '',
+            powderedAt: b.powdering?.powderedAt || b.dehydration?.completedAt || b.createdAt
+          });
+        }
+
+        if (dehydratedKg > 0.01) {
+          availablePowderStock.push({
+            _id: bothExist ? `${b._id}::dehydrated` : b._id,
+            batchId: b._id,
+            batchCode: b.batchCode,
+            produce: b.produce,
+            farmerName: b.farmerName || '',
+            materialForm: 'dehydrated',
+            isPowdered: false,
+            meshSize: 'Unmilled (Direct Pack)',
+            currentStage: b.currentStage,
+            initialPowderedKg: directInitial,
+            consumedKg: Math.max(0, parseFloat((directInitial - dehydratedKg).toFixed(2))),
+            availableKg: dehydratedKg,
+            notes: b.powdering?.notes || b.sorting?.notes || '',
+            powderedAt: b.dehydration?.completedAt || b.createdAt
+          });
+        }
+      });
+    availablePowderStock.sort((a, b) => new Date(a.powderedAt || 0).getTime() - new Date(b.powderedAt || 0).getTime());
 
     // Aggregate available powder per crop/produce so Factory & Admin see totals at a glance
     const produceMap = new Map<string, { produce: string; availableKg: number; initialPowderedKg: number; consumedKg: number; batchCount: number }>();
@@ -2582,6 +2689,18 @@ export const claimPowderingBatches = async (req: Request, res: Response) => {
         });
       }
 
+      const hadStage4Activity = Boolean(
+        b.powdering?.isPowdered ||
+        (Array.isArray(b.powdering?.runs) && b.powdering.runs.length > 0) ||
+        typeof b.powdering?.powderedAvailableKg === 'number'
+      );
+      if (!hadStage4Activity) {
+        b.powdering.powderedAvailableKg = 0;
+        b.powdering.dehydratedAvailableKg = 0;
+      } else {
+        if (b.powdering.powderedAvailableKg === undefined) b.powdering.powderedAvailableKg = 0;
+        if (b.powdering.dehydratedAvailableKg === undefined) b.powdering.dehydratedAvailableKg = 0;
+      }
       b.powdering.claimedForPowdering = true;
       b.powdering.sievingStartedAt = timestamp;
       b.powdering.startWeightKg = startDryKg || claimKg;
@@ -2658,7 +2777,18 @@ export const updatePowderingBatch = async (req: Request, res: Response) => {
         notes: notes || ''
       });
 
-      const prevPackedKg = Number(b.packing?.totalFinishedKg || 0);
+      const hasTrackedStage4 = existingRuns.length > 1 || typeof b.powdering?.powderedAvailableKg === 'number';
+      const prevPowAvail = hasTrackedStage4
+        ? (typeof b.powdering?.powderedAvailableKg === 'number'
+            ? b.powdering.powderedAvailableKg
+            : getBatchPackBreakdown(b).powderedKg)
+        : 0;
+      const prevDehydAvail = hasTrackedStage4
+        ? (typeof b.powdering?.dehydratedAvailableKg === 'number'
+            ? b.powdering.dehydratedAvailableKg
+            : getBatchPackBreakdown(b).dehydratedKg)
+        : 0;
+      const nextPowAvail = parseFloat((prevPowAvail + pw).toFixed(2));
       b.powdering.startWeightKg = startDryKg;
       b.powdering.totalUsedKg = newTotalUsedDry;
       b.powdering.remainingToPowderKg = forceCloseToNextStage ? 0 : leftDryKg;
@@ -2666,12 +2796,14 @@ export const updatePowderingBatch = async (req: Request, res: Response) => {
       b.powdering.claimedForPowdering = false;
       b.powdering.preSievedWeightKg = newTotalUsedDry;
       b.powdering.powderedWeightKg = cumulativeOutKg;
+      b.powdering.powderedAvailableKg = nextPowAvail;
+      b.powdering.dehydratedAvailableKg = prevDehydAvail;
       b.powdering.isPowdered = true;
       b.powdering.lossWeightKg = cumulativeLoss;
       b.powdering.powderedAt = powderedAt ? new Date(powderedAt) : new Date();
       b.powdering.runs = existingRuns;
       b.totalFinishedKg = cumulativeOutKg;
-      b.remainingKg = Math.max(0, parseFloat((cumulativeOutKg - prevPackedKg).toFixed(2)));
+      b.remainingKg = parseFloat((nextPowAvail + prevDehydAvail).toFixed(2));
       b.currentStage = resolveActiveBatchStage(b);
     }
 
@@ -2711,6 +2843,8 @@ export const finalizePowderingBatches = async (req: Request, res: Response) => {
       if (notes) b.powdering.notes = notes;
       b.totalFinishedKg = allocatedPowder;
       b.remainingKg = allocatedPowder;
+      b.powdering.powderedAvailableKg = allocatedPowder;
+      b.powdering.dehydratedAvailableKg = 0;
       b.powdering.remainingToPowderKg = 0;
       b.powdering.pendingClaimKg = 0;
       b.currentStage = resolveActiveBatchStage(b);
@@ -3543,28 +3677,44 @@ export const createPackage = async (req: Request, res: Response) => {
     const packWeightGm = Math.round(sizeKg * 1000);
     const returnedKg = Math.max(0, Number(weightReturnedKg) || 0);
 
-    const allocations: { batchId: string; quantityKg: number }[] = Array.isArray(batchAllocations) ? batchAllocations : [];
+    const allocations: { batchId: string; quantityKg: number; materialForm?: 'powdered' | 'dehydrated' }[] = Array.isArray(batchAllocations) ? batchAllocations : [];
     if (allocations.length === 0) {
       return res.status(400).json({ error: 'Please select at least one batch and specify quantity to use.' });
     }
 
-    // Aggregate per batch & validate available powder before mutating state
-    const requestedPerBatch: Record<string, number> = {};
-    const validAllocs: { batch: any; qty: number }[] = [];
+    // Aggregate per (batch, materialForm) & validate available stock before mutating state
+    const requestedPerLot: Record<string, number> = {};
+    const validAllocs: { batch: any; qty: number; materialForm: 'powdered' | 'dehydrated' }[] = [];
 
     for (const alloc of allocations) {
-      const b = memoryStore.batches.find(batch => batch._id === alloc.batchId || batch.batchCode === alloc.batchId);
+      const rawId = String(alloc.batchId || '');
+      const [baseId, suffixForm] = rawId.split('::');
+      const b = memoryStore.batches.find(batch => batch._id === baseId || batch.batchCode === baseId);
       const qty = Math.max(0, Number(alloc.quantityKg) || 0);
       if (!b || qty <= 0) continue;
 
-      const available = getBatchAvailablePowderKg(b);
-      requestedPerBatch[b._id] = (requestedPerBatch[b._id] || 0) + qty;
-      if (requestedPerBatch[b._id] > available + 0.05) {
+      const breakdown = getBatchPackBreakdown(b);
+      const resolvedForm: 'powdered' | 'dehydrated' =
+        alloc.materialForm === 'dehydrated' || suffixForm === 'dehydrated'
+          ? 'dehydrated'
+          : alloc.materialForm === 'powdered' || suffixForm === 'powdered'
+            ? 'powdered'
+            : (breakdown.powderedKg > 0.01 && breakdown.dehydratedKg <= 0.01
+                ? 'powdered'
+                : breakdown.dehydratedKg > 0.01 && breakdown.powderedKg <= 0.01
+                  ? 'dehydrated'
+                  : (b.powdering?.isPowdered ? 'powdered' : 'dehydrated'));
+
+      const available = resolvedForm === 'powdered' ? breakdown.powderedKg : breakdown.dehydratedKg;
+      const lotKey = `${b._id}::${resolvedForm}`;
+      requestedPerLot[lotKey] = (requestedPerLot[lotKey] || 0) + qty;
+      if (requestedPerLot[lotKey] > available + 0.05) {
+        const formLabel = resolvedForm === 'powdered' ? 'powdered' : 'dehydrated';
         return res.status(400).json({
-          error: `Insufficient powder in batch ${b.batchCode} (${b.produce}): requested ${requestedPerBatch[b._id].toFixed(2)} kg, only ${available.toFixed(2)} kg available.`
+          error: `Insufficient ${formLabel} stock in batch ${b.batchCode} (${b.produce}): requested ${requestedPerLot[lotKey].toFixed(2)} kg, only ${available.toFixed(2)} kg available.`
         });
       }
-      validAllocs.push({ batch: b, qty });
+      validAllocs.push({ batch: b, qty, materialForm: resolvedForm });
     }
 
     if (validAllocs.length === 0) {
@@ -3606,7 +3756,7 @@ export const createPackage = async (req: Request, res: Response) => {
       if (!produceNames.includes(batch.produce)) produceNames.push(batch.produce);
     });
     const isBlend = produceNames.length > 1 || validAllocs.some(v => v.batch.isMixture);
-    const anyPowdered = validAllocs.some(v => Boolean(v.batch.powdering?.isPowdered));
+    const anyPowdered = validAllocs.some(v => v.materialForm === 'powdered');
     const defaultSkuName = isBulkSack
       ? (produceNames.length > 1
           ? `${produceNames.join(' & ')} Blend Bulk Sack (${sizeStr})`
@@ -3635,16 +3785,24 @@ export const createPackage = async (req: Request, res: Response) => {
 
     const countToday = existingPkgs.length + 1;
     const sourceBatchesList: any[] = [];
-    validAllocs.forEach(({ batch: b, qty }) => {
-      const currentRemaining = getBatchAvailablePowderKg(b);
-      const batchStartKg = Number(b.powdering?.powderedWeightKg || b.dehydration?.postDryWeightKg || b.totalFinishedKg || currentRemaining) || currentRemaining;
+    validAllocs.forEach(({ batch: b, qty, materialForm }) => {
+      const hadExplicitDehyd = typeof b.powdering?.dehydratedAvailableKg === 'number';
+      const breakdown = getBatchPackBreakdown(b);
+      const lotIsPowdered = materialForm === 'powdered';
+      const currentLotAvail = lotIsPowdered ? breakdown.powderedKg : breakdown.dehydratedKg;
+      const batchStartKg = lotIsPowdered
+        ? Number(b.powdering?.powderedWeightKg || breakdown.powderedKg)
+        : Number(b.dehydration?.postDryWeightKg || breakdown.dehydratedKg);
       const returnedShare = totalMaterialUsedKg > 0 ? (qty / totalMaterialUsedKg) * returnedKg : 0;
       const netDeductedOnBatch = Math.max(0, parseFloat((qty - returnedShare).toFixed(2)));
-      const newRemaining = Math.max(0, parseFloat((currentRemaining - netDeductedOnBatch).toFixed(2)));
+      const nextLotAvail = Math.max(0, parseFloat((currentLotAvail - netDeductedOnBatch).toFixed(2)));
+      const nextPowderedAvail = lotIsPowdered ? nextLotAvail : breakdown.powderedKg;
+      const nextDehydratedAvail = lotIsPowdered ? breakdown.dehydratedKg : nextLotAvail;
+      const newRemaining = parseFloat((nextPowderedAvail + nextDehydratedAvail).toFixed(2));
 
-      if (!b.powdering?.isPowdered) {
+      if (!b.powdering?.isPowdered && !hadExplicitDehyd) {
         const dryRemBefore = Number(
-          typeof b.powdering?.remainingToPowderKg === 'number' ? b.powdering.remainingToPowderKg : currentRemaining
+          typeof b.powdering?.remainingToPowderKg === 'number' ? b.powdering.remainingToPowderKg : currentLotAvail
         );
         const dryRemAfter = Math.max(0, parseFloat((dryRemBefore - netDeductedOnBatch).toFixed(2)));
         b.powdering = {
@@ -3656,8 +3814,16 @@ export const createPackage = async (req: Request, res: Response) => {
           remainingToPowderKg: dryRemAfter,
           preSievedWeightKg: Number(b.powdering?.preSievedWeightKg || batchStartKg),
           powderedWeightKg: Number(b.powdering?.powderedWeightKg || batchStartKg),
+          powderedAvailableKg: nextPowderedAvail,
+          dehydratedAvailableKg: nextDehydratedAvail,
           meshSize: b.powdering?.meshSize || 'Unmilled / Direct Pack',
           lossWeightKg: Number(b.powdering?.lossWeightKg || 0)
+        };
+      } else {
+        b.powdering = {
+          ...(b.powdering || {}),
+          powderedAvailableKg: nextPowderedAvail,
+          dehydratedAvailableKg: nextDehydratedAvail
         };
       }
 
@@ -3668,7 +3834,8 @@ export const createPackage = async (req: Request, res: Response) => {
         produce: b.produce,
         batchStartKg,
         quantityUsedKg: netDeductedOnBatch,
-        isPowdered: Boolean(b.powdering?.isPowdered),
+        materialForm,
+        isPowdered: lotIsPowdered,
         remainingKg: newRemaining
       });
 
@@ -3688,7 +3855,9 @@ export const createPackage = async (req: Request, res: Response) => {
         packsProduced: packsCount,
         startPowderKg: batchStartKg,
         usedPowderKg: netDeductedOnBatch,
-        leftPowderKg: newRemaining,
+        leftPowderKg: nextLotAvail,
+        materialForm,
+        isPowdered: lotIsPowdered,
         packedAt: new Date().toISOString(),
         packedBy: packedBy || 'Packing Crew A'
       });

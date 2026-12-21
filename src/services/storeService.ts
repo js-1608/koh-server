@@ -226,6 +226,8 @@ export interface IStoreBatch {
     totalUsedKg?: number;
     remainingToPowderKg?: number;
     pendingClaimKg?: number;
+    powderedAvailableKg?: number;
+    dehydratedAvailableKg?: number;
     preSievedWeightKg: number;
     powderedWeightKg: number;
     meshSize: string;
