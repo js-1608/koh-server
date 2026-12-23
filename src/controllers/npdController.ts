@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { memoryStore, saveStore } from '../services/storeService';
+import { memoryStore, saveStore, getCompanySettings } from '../services/storeService';
 
 export const getNpdProducts = async (req: Request, res: Response) => {
   try {
@@ -113,7 +113,7 @@ export const promoteNpdToSku = async (req: Request, res: Response) => {
       currentStock: 100,
       reorderThreshold: 50,
       platforms: { amazon: true, blinkit: true, d2c: true, b2b: false },
-      fssaiLicenseNumber: '13621014000321',
+      fssaiLicenseNumber: getCompanySettings().fssaiLicenseNumber,
       status: 'active' as const
     };
 

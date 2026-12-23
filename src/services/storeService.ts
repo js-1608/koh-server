@@ -1,3 +1,94 @@
+export interface ISmtpSettings {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass: string;
+  fromName: string;
+  fromEmail: string;
+}
+
+export interface IStoreCompanySettings {
+  _id: string;
+  companyName: string;
+  factoryAddress: string;
+  fssaiLicenseNumber: string;
+  gstin?: string;
+  smtp?: ISmtpSettings;
+  updatedAt?: Date | string;
+  updatedBy?: string;
+}
+
+export const LEGACY_PLACEHOLDER_FSSAI_NUMBERS = [
+  '13621014000321',
+  '13622014000345',
+  '13622014000388',
+  '13624999000182'
+];
+
+export const getCompanySettings = (): IStoreCompanySettings => {
+  const saved = Array.isArray(memoryStore.companySettings) && memoryStore.companySettings.length > 0
+    ? memoryStore.companySettings[0]
+    : null;
+  return {
+    _id: saved?._id || 'company_profile_master',
+    companyName: saved?.companyName || 'Nurture Fields Industries Private Limited',
+    factoryAddress: saved?.factoryAddress || '',
+    fssaiLicenseNumber: saved?.fssaiLicenseNumber || '',
+    gstin: saved?.gstin || '',
+    smtp: saved?.smtp,
+    updatedAt: saved?.updatedAt,
+    updatedBy: saved?.updatedBy
+  };
+};
+
+export const getEffectiveSmtpSettings = (): ISmtpSettings => {
+  const savedSmtp = getCompanySettings().smtp;
+  const host = (savedSmtp?.host || process.env.SMTP_HOST || '').trim();
+  const portRaw = savedSmtp?.port || Number(process.env.SMTP_PORT) || 587;
+  const secure = savedSmtp?.secure !== undefined
+    ? Boolean(savedSmtp.secure)
+    : (process.env.SMTP_SECURE === 'true' || portRaw === 465);
+  const user = (savedSmtp?.user || process.env.SMTP_USER || '').trim();
+  const pass = (savedSmtp?.pass || process.env.SMTP_PASS || '').trim();
+  const fromName = (savedSmtp?.fromName || process.env.SMTP_FROM_NAME || getCompanySettings().companyName || 'KOH Foods ERP').trim();
+  const fromEmail = (savedSmtp?.fromEmail || process.env.SMTP_FROM_EMAIL || user).trim();
+
+  return {
+    host,
+    port: Number(portRaw) || 587,
+    secure,
+    user,
+    pass,
+    fromName,
+    fromEmail
+  };
+};
+
+export const getSanitizedCompanySettings = () => {
+  const base = getCompanySettings();
+  const eff = getEffectiveSmtpSettings();
+  return {
+    _id: base._id,
+    companyName: base.companyName,
+    factoryAddress: base.factoryAddress,
+    fssaiLicenseNumber: base.fssaiLicenseNumber,
+    gstin: base.gstin,
+    updatedAt: base.updatedAt,
+    updatedBy: base.updatedBy,
+    smtp: {
+      host: eff.host,
+      port: eff.port,
+      secure: eff.secure,
+      user: eff.user,
+      hasPassword: Boolean(eff.pass),
+      fromName: eff.fromName,
+      fromEmail: eff.fromEmail,
+      configured: Boolean(eff.host && eff.user && eff.pass)
+    }
+  };
+};
+
 // Typed interfaces for In-Memory and Mongo database store
 
 export interface IStoreFarmer {
@@ -1399,6 +1490,7 @@ export interface IMemoryStore {
   stockMovements: IStoreStockMovement[];
   planningScenarios?: any[];
   demandPlans?: any[];
+  companySettings?: IStoreCompanySettings[];
   channelCustomStats?: {
     instagram?: { followers: number; following?: number; postsCount?: number; reach30d?: number; er?: string };
     youtube?: { subs: number; videosCount?: number; totalViews?: number; watchHours?: number; er?: string };
@@ -1446,6 +1538,7 @@ export const ALL_SYSTEM_MODULES = [
   'pnl',
   'finance',
   'users',
+  'settings',
   'flowchart'
 ];
 
@@ -1529,7 +1622,8 @@ export const memoryStore: IMemoryStore = {
   retailOrders: [],
   stockMovements: [],
   planningScenarios: [],
-  demandPlans: []
+  demandPlans: [],
+  companySettings: []
 };
 
 // Static marketing dummy data removed: all data is user-entered

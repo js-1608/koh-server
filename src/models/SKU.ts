@@ -51,7 +51,7 @@ const SKUSchema = new Schema<ISKU>({
     instamart: { type: Boolean, default: false },
     zepto: { type: Boolean, default: false }
   },
-  fssaiLicenseNumber: { type: String, default: '13621014000321' },
+  fssaiLicenseNumber: { type: String, default: '' },
   status: { type: String, enum: ['active', 'low_stock', 'out_of_stock', 'discontinued'], default: 'active' },
   createdAt: { type: Date, default: Date.now }
 });

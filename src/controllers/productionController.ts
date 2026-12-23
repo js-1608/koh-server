@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { memoryStore, saveStore } from '../services/storeService';
+import { memoryStore, saveStore, getCompanySettings } from '../services/storeService';
 import { RawMaterialReceipt } from '../models/RawMaterialReceipt';
 import { ProductionBatch } from '../models/ProductionBatch';
 import { reconcileAllCropsAndFarmers, syncGuidelineToMaster } from '../services/cropSyncService';
@@ -1886,7 +1886,7 @@ export const syncSkuStockFromPacking = ({
     channelStock: { factory: Math.max(0, Number(packsCount) || 0), amazon: 0, shopify: 0 },
     reorderThreshold: 50,
     platforms: { amazon: true, blinkit: true, d2c: true, b2b: true, instamart: false, zepto: false },
-    fssaiLicenseNumber: '13621014000321',
+    fssaiLicenseNumber: getCompanySettings().fssaiLicenseNumber,
     status: (packsCount <= 50 ? 'low_stock' : 'active') as 'active' | 'low_stock' | 'out_of_stock' | 'discontinued'
   };
 
@@ -4932,6 +4932,7 @@ export const getProductTrace = async (req: Request, res: Response) => {
       )
     );
 
+    const company = getCompanySettings();
     const linkedTest = compliance.find(c => c.batchCode === contributingBatches[0]?.batchCode) || compliance[0] || {
       _id: 'cmp_eurofins_default',
       testType: 'FSSAI Full Nutritional & Heavy Metal Assay',
@@ -4947,7 +4948,7 @@ export const getProductTrace = async (req: Request, res: Response) => {
         { parameter: 'E. coli per g', value: 'Absent', standardLimit: '< 10 CFU/g', passed: true }
       ],
       verifiedBy: 'Dr. K. Sharma (QA Director)',
-      fssaiLicenseNumber: '13622014000345'
+      fssaiLicenseNumber: company.fssaiLicenseNumber
     };
 
     return res.json({
@@ -4957,7 +4958,11 @@ export const getProductTrace = async (req: Request, res: Response) => {
       childPackages,
       downstreamOrders,
       batches: batchLineage,
-      compliance: linkedTest,
+      compliance: {
+        ...linkedTest,
+        fssaiLicenseNumber: company.fssaiLicenseNumber || (linkedTest as any).fssaiLicenseNumber || ''
+      },
+      companyProfile: company,
       summary: {
         productId: pkg.outputId || pkg.productId,
         packBatchCode: pkg.packBatchCode || pkg.sourceBatches?.[0]?.batchCode || pkg.outputId,
@@ -4976,7 +4981,10 @@ export const getProductTrace = async (req: Request, res: Response) => {
         vehicleNo: pkg.dispatch?.vehicleNo || 'TS 08 UB 4120',
         gatePassNo: pkg.dispatch?.gatePassNo || 'GP-20261013-004',
         averageFinalMoisture: '4.4%',
-        fssaiLicenseNumber: '13622014000345'
+        fssaiLicenseNumber: company.fssaiLicenseNumber,
+        factoryAddress: company.factoryAddress,
+        companyName: company.companyName,
+        gstin: company.gstin
       }
     });
   } catch (error: any) {

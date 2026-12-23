@@ -48,7 +48,8 @@ export const DB_COLLECTIONS: (keyof IMemoryStore)[] = [
   'retailOrders',
   'stockMovements',
   'planningScenarios',
-  'demandPlans'
+  'demandPlans',
+  'companySettings'
 ];
 
 export const isDbConnected = (): boolean => {

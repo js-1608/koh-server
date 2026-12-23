@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { memoryStore, saveStore } from '../services/storeService';
+import { memoryStore, saveStore, getCompanySettings } from '../services/storeService';
 import { fetchShopifyCatalogProducts, getShopifyConfigStatus, pushShopifyInventoryLevel } from '../services/shopifyService';
 import {
   fetchAmazonFbaInventory,
@@ -157,7 +157,7 @@ export const createSku = async (req: Request, res: Response) => {
       safetyBuffer: Math.max(0, Number(safetyBuffer) || 0),
       reorderThreshold: 50,
       platforms: platforms || { amazon: true, blinkit: true, d2c: true, b2b: false, instamart: true, zepto: false },
-      fssaiLicenseNumber: '13621014000321',
+      fssaiLicenseNumber: getCompanySettings().fssaiLicenseNumber,
       status: (totalStock <= 0 ? 'out_of_stock' : totalStock <= 50 ? 'low_stock' : 'active') as 'active' | 'low_stock' | 'out_of_stock' | 'discontinued'
     };
 
@@ -410,7 +410,7 @@ export const syncShopifyCatalog = async (req: Request, res: Response) => {
           lastChannelSyncAt: result.syncedAt,
           reorderThreshold: 50,
           platforms: { amazon: true, blinkit: true, d2c: true, b2b: true, instamart: false, zepto: false },
-          fssaiLicenseNumber: '13621014000321',
+          fssaiLicenseNumber: getCompanySettings().fssaiLicenseNumber,
           status: shopQty > 0 ? (shopQty <= 50 ? 'low_stock' : 'active') : (item.available ? 'active' : 'out_of_stock')
         });
         createdCount++;

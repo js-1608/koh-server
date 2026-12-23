@@ -1,60 +1,200 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { memoryStore, ALL_SYSTEM_MODULES, saveStore } from '../services/storeService';
 import { User } from '../models/User';
+import { sendOtpEmail } from '../services/emailService';
 
-export const login = async (req: Request, res: Response) => {
+interface OtpRecord {
+  code: string;
+  expiresAt: number;
+  attempts: number;
+  createdAt: number;
+}
+
+const otpStore = new Map<string, OtpRecord>();
+const OTP_TTL_MS = 10 * 60 * 1000;
+const DEV_FIXED_OTP = '1234';
+
+const isProductionMode = () => String(process.env.NODE_ENV || '').toLowerCase() === 'production';
+
+const maskEmailAddress = (email: string) => {
+  const [local, domain] = String(email || '').split('@');
+  if (!domain) return email;
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}***@${domain}`;
+};
+
+const issueSessionForUser = (user: any, method: 'password' | 'otp') => {
+  user.lastLogin = new Date();
+  saveStore('users');
+
+  memoryStore.activityLogs.unshift({
+    _id: `log_${Date.now()}`,
+    module: 'Auth',
+    action: method === 'otp' ? 'otp_login' : 'login',
+    title: 'User Logged In',
+    description: `${user.name} (${user.email}) logged in via ${method === 'otp' ? 'OTP' : 'password'} with role [${user.role}].`,
+    entityId: user._id,
+    userName: user.name,
+    timestamp: new Date()
+  });
+  saveStore('activityLogs');
+
+  const safeUser = {
+    _id: user._id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    modules: user.modules,
+    avatar: user.avatar,
+    isActive: true,
+    lastLogin: user.lastLogin
+  };
+
+  return {
+    success: true,
+    token: `koh_jwt_${user._id}_${Date.now()}`,
+    user: safeUser
+  };
+};
+
+export const getAuthMode = async (_req: Request, res: Response) => {
+  return res.json({
+    mode: isProductionMode() ? 'production' : 'development',
+    devOtpHint: isProductionMode() ? undefined : DEV_FIXED_OTP
+  });
+};
+
+export const requestLoginOtp = async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
-
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required' });
+    const { email, password, portal } = req.body;
+    if (!email || !String(email).trim() || !password || !String(password)) {
+      return res.status(400).json({ error: 'Email and password are required to request login OTP.' });
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    const user = memoryStore.users.find(
-      u => u.email.toLowerCase() === cleanEmail && u.password === password
-    );
-
-    if (!user) {
-      return res.status(401).json({ error: 'Invalid email or password' });
+    const cleanEmail = String(email).trim().toLowerCase();
+    const user = memoryStore.users.find(u => u.email.toLowerCase() === cleanEmail);
+    if (!user || user.password !== String(password)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
     }
-
     if (user.isActive === false) {
       return res.status(403).json({ error: 'Account is suspended. Please contact Admin.' });
     }
 
-    user.lastLogin = new Date();
-    saveStore('users');
+    const prod = isProductionMode();
+    const code = prod ? String(crypto.randomInt(100000, 1000000)) : DEV_FIXED_OTP;
 
-    // Log the login activity
-    memoryStore.activityLogs.unshift({
-      _id: `log_${Date.now()}`,
-      module: 'Auth',
-      action: 'login',
-      title: 'User Logged In',
-      description: `${user.name} (${user.email}) logged in with role [${user.role}].`,
-      entityId: user._id,
-      userName: user.name,
-      timestamp: new Date()
+    otpStore.set(cleanEmail, {
+      code,
+      expiresAt: Date.now() + OTP_TTL_MS,
+      attempts: 0,
+      createdAt: Date.now()
     });
-    saveStore('activityLogs');
 
-    const safeUser = {
-      _id: user._id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      modules: user.modules,
-      avatar: user.avatar,
-      isActive: true,
-      lastLogin: user.lastLogin
-    };
+    if (prod) {
+      const appLabel = portal === 'factory' ? 'Factory Floor Station' : 'Admin Command Center';
+      try {
+        await sendOtpEmail({
+          toEmail: user.email,
+          userName: user.name,
+          otpCode: code,
+          appLabel
+        });
+      } catch (mailErr: any) {
+        otpStore.delete(cleanEmail);
+        return res.status(400).json({
+          error: mailErr?.message || 'Failed to deliver OTP email via SMTP.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        mode: 'production',
+        email: user.email,
+        maskedEmail: maskEmailAddress(user.email),
+        message: `Login OTP sent to ${maskEmailAddress(user.email)}.`,
+        expiresInSeconds: Math.round(OTP_TTL_MS / 1000)
+      });
+    }
 
     return res.json({
       success: true,
-      token: `koh_jwt_${user._id}_${Date.now()}`,
-      user: safeUser
+      mode: 'development',
+      email: user.email,
+      maskedEmail: maskEmailAddress(user.email),
+      message: `Dev Mode active: use OTP ${DEV_FIXED_OTP} to sign in.`,
+      devOtp: DEV_FIXED_OTP,
+      expiresInSeconds: Math.round(OTP_TTL_MS / 1000)
     });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const verifyLoginOtp = async (req: Request, res: Response) => {
+  try {
+    const { email, password, otp } = req.body;
+    if (!email || !password || !otp) {
+      return res.status(400).json({ error: 'Email, password, and OTP code are required.' });
+    }
+
+    const cleanEmail = String(email).trim().toLowerCase();
+    const cleanOtp = String(otp).trim();
+    const user = memoryStore.users.find(
+      u => u.email.toLowerCase() === cleanEmail && u.password === String(password)
+    );
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (user.isActive === false) {
+      return res.status(403).json({ error: 'Account is suspended. Please contact Admin.' });
+    }
+
+    const prod = isProductionMode();
+    const record = otpStore.get(cleanEmail);
+
+    if (!prod) {
+      if (cleanOtp !== DEV_FIXED_OTP && (!record || cleanOtp !== record.code)) {
+        return res.status(401).json({ error: `Invalid OTP. In dev mode enter ${DEV_FIXED_OTP}.` });
+      }
+      otpStore.delete(cleanEmail);
+      return res.json(issueSessionForUser(user, 'otp'));
+    }
+
+    if (!record) {
+      return res.status(401).json({ error: 'No active OTP found. Please request a new OTP.' });
+    }
+    if (Date.now() > record.expiresAt) {
+      otpStore.delete(cleanEmail);
+      return res.status(401).json({ error: 'OTP has expired. Please request a new OTP.' });
+    }
+    if (record.attempts >= 5) {
+      otpStore.delete(cleanEmail);
+      return res.status(429).json({ error: 'Too many invalid attempts. Please request a new OTP.' });
+    }
+    if (cleanOtp !== record.code) {
+      record.attempts += 1;
+      return res.status(401).json({
+        error: `Invalid OTP code. ${Math.max(0, 5 - record.attempts)} attempt(s) remaining.`
+      });
+    }
+
+    otpStore.delete(cleanEmail);
+    return res.json(issueSessionForUser(user, 'otp'));
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+export const login = async (req: Request, res: Response) => {
+  try {
+    const { email, password, otp } = req.body;
+
+    if (!email || !password || !otp) {
+      return res.status(400).json({ error: 'Email, password, and OTP are required to login.' });
+    }
+
+    return verifyLoginOtp(req, res);
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
   }

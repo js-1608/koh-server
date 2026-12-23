@@ -1,7 +1,17 @@
 import webhookRoutes from './webhookRoutes';
 import { Router } from 'express';
 import { uploadMedia } from '../middleware/uploadMiddleware';
-import { login, getMe, getAllUsers, createUser, updateUser, deleteUser } from '../controllers/authController';
+import {
+  login,
+  getAuthMode,
+  requestLoginOtp,
+  verifyLoginOtp,
+  getMe,
+  getAllUsers,
+  createUser,
+  updateUser,
+  deleteUser
+} from '../controllers/authController';
 import {
   getProductionStats,
   getReceipts,
@@ -190,6 +200,12 @@ import {
   getCollabShopifyOrders
 } from '../controllers/marketingController';
 import {
+  getCompanyProfile,
+  updateCompanyProfile,
+  updateSmtpProfile,
+  testSmtpProfile
+} from '../controllers/settingsController';
+import {
   getPayments,
   createPayment,
   payPayment
@@ -260,6 +276,9 @@ import { getDatabaseStats, persistAllToDb } from '../services/dbService';
 const router = Router();
 
 // Authentication & RBAC User Management
+router.get('/auth/mode', getAuthMode);
+router.post('/auth/request-otp', requestLoginOtp);
+router.post('/auth/verify-otp', verifyLoginOtp);
 router.post('/auth/login', login);
 router.get('/auth/me', getMe);
 router.get('/users', getAllUsers);
@@ -573,6 +592,12 @@ router.post('/planning/push-cultivation', pushCultivationPlan);
 router.get('/finance/pnl', getPnlEntries);
 router.get('/finance/pnl/:month', getPnlByMonth);
 router.post('/finance/pnl/:month', updatePnlEntry);
+
+// Company & Factory Profile + SMTP Settings
+router.get('/settings/company', getCompanyProfile);
+router.put('/settings/company', updateCompanyProfile);
+router.put('/settings/smtp', updateSmtpProfile);
+router.post('/settings/smtp/test', testSmtpProfile);
 
 // System & Database Administration
 router.get('/system/db-status', async (req, res) => {

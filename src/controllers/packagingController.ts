@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { memoryStore, IStorePackaging, saveStore } from '../services/storeService';
+import { memoryStore, IStorePackaging, saveStore, getCompanySettings } from '../services/storeService';
 
 // GET /api/packaging
 export const getPackaging = async (req: Request, res: Response) => {
@@ -48,7 +48,7 @@ export const createPackaging = async (req: Request, res: Response) => {
       version: 'v1.0',
       status: 'review',
       packagingType: packagingType || 'Standup Zipper Pouch',
-      fssaiNumber: fssaiNumber || '13622014000345',
+      fssaiNumber: fssaiNumber || getCompanySettings().fssaiLicenseNumber,
       netWeight: netWeight || '100g',
       regulatoryStandard: regulatoryStandard || 'FSSAI Standards',
       barcode: barcode || '890' + Math.floor(1000000000 + Math.random() * 9000000000),
