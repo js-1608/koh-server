@@ -21,7 +21,7 @@ const storage = multer.diskStorage({
   }
 });
 
-// File filter for images and videos
+// File filter for images, videos, and PDF documents
 const fileFilter = (req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
   const allowedMime = [
     'image/jpeg',
@@ -29,6 +29,7 @@ const fileFilter = (req: any, file: Express.Multer.File, cb: multer.FileFilterCa
     'image/webp',
     'image/gif',
     'image/svg+xml',
+    'application/pdf',
     'video/mp4',
     'video/quicktime',
     'video/webm',
@@ -36,10 +37,16 @@ const fileFilter = (req: any, file: Express.Multer.File, cb: multer.FileFilterCa
     'video/mpeg'
   ];
 
-  if (allowedMime.includes(file.mimetype) || file.mimetype.startsWith('image/') || file.mimetype.startsWith('video/')) {
+  const isPdfExt = path.extname(file.originalname || '').toLowerCase() === '.pdf';
+  if (
+    allowedMime.includes(file.mimetype) ||
+    file.mimetype.startsWith('image/') ||
+    file.mimetype.startsWith('video/') ||
+    (isPdfExt && file.mimetype === 'application/octet-stream')
+  ) {
     cb(null, true);
   } else {
-    cb(new Error(`Unsupported file type: ${file.mimetype}. Please upload images (JPG, PNG, WebP) or videos (MP4, MOV).`));
+    cb(new Error(`Unsupported file type: ${file.mimetype}. Please upload images (JPG, PNG, WebP), PDF documents, or videos.`));
   }
 };
 

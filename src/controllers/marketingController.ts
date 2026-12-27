@@ -36,7 +36,7 @@ export const uploadMediaFiles = async (req: Request, res: Response) => {
     const file = req.file as Express.Multer.File | undefined;
 
     const host = req.protocol + '://' + req.get('host');
-    const uploadedFiles: Array<{ url: string; fullUrl: string; filename: string; mimetype: string; size: number }> = [];
+    const uploadedFiles: Array<{ url: string; fullUrl: string; filename: string; originalName: string; mimetype: string; size: number }> = [];
 
     const fileList = files || (file ? [file] : []);
     if (fileList.length === 0) {
@@ -48,6 +48,7 @@ export const uploadMediaFiles = async (req: Request, res: Response) => {
         url: `/uploads/${f.filename}`,
         fullUrl: `${host}/uploads/${f.filename}`,
         filename: f.filename,
+        originalName: f.originalname,
         mimetype: f.mimetype,
         size: f.size
       });

@@ -450,15 +450,21 @@ export interface IStorePackage {
   parentPackBatchCode?: string;
   repackRuns?: Array<{
     repackId: string;
-    childPackageId: string;
-    childOutputId: string;
-    childPackBatchCode: string;
+    runType?: 'repack' | 'repowder' | 'move_to_powdering';
+    childPackageId?: string;
+    childOutputId?: string;
+    childPackBatchCode?: string;
+    childBatchId?: string;
+    childBatchCode?: string;
     containerType: string;
     skuName: string;
     skuSize: string;
     packsProduced: number;
     usedBulkKg: number;
+    powderedOutputKg?: number;
+    lossWeightKg?: number;
     leftBulkKg: number;
+    meshSize?: string;
     targetWarehouse?: string;
     repackedAt: string;
     repackedBy?: string;
@@ -469,6 +475,7 @@ export interface IStorePackage {
     produce: string;
     batchStartKg?: number;
     quantityUsedKg: number;
+    materialForm?: 'powdered' | 'dehydrated';
     isPowdered: boolean;
     remainingKg: number;
   }[];
@@ -566,6 +573,9 @@ export interface IStoreStockMovement {
   type:
     | 'packed_from_factory'
     | 'powder_deducted'
+    | 'bulk_repowdered'
+    | 'bulk_moved_to_powdering'
+    | 'dehydrated_moved_to_powdering'
     | 'supply_deducted'
     | 'order_packed_fefo'
     | 'transfer_to_fba'
@@ -1162,6 +1172,13 @@ export interface IStorePayment {
   createdAt: Date;
 }
 
+export interface IExpenseAttachment {
+  url: string;
+  fileName: string;
+  mimeType: string;
+  kind: 'image' | 'pdf';
+}
+
 export interface IStoreExpense {
   _id: string;
   voucherNo: string;
@@ -1174,6 +1191,10 @@ export interface IStoreExpense {
   status: 'pending' | 'approved' | 'rejected';
   reimbursementStatus: 'pending' | 'processing' | 'complete';
   billImageKey?: string;
+  billFileName?: string;
+  billMimeType?: string;
+  attachments?: IExpenseAttachment[];
+  updatedAt?: Date | string;
   createdAt: Date;
 }
 

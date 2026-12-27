@@ -46,6 +46,7 @@ import {
   combinePowderingBatches,
   validateCombineBatches,
   combineMixtureBatches,
+  moveDehydratedBatchToPowdering,
   getRecipes,
   createRecipe,
   updateRecipe,
@@ -53,6 +54,8 @@ import {
   getPackages,
   createPackage,
   repackBulkPackage,
+  repowderBulkPackage,
+  moveBulkPackToPowdering,
   dispatchPackageToWarehouse,
   deletePackage,
   getProductTrace
@@ -329,6 +332,7 @@ router.post('/production/powdering/finalize', finalizePowderingBatches);
 router.post('/production/powdering/validate-combine', validateCombineBatches);
 router.post('/production/powdering/combine', combinePowderingBatches);
 router.post('/production/powdering/combine-mixture', combineMixtureBatches);
+router.post('/production/batches/:id/move-to-powdering', moveDehydratedBatchToPowdering);
 
 // Recipes Book (Mixture Proportions set by Admin)
 router.get('/production/recipes', getRecipes);
@@ -340,6 +344,8 @@ router.delete('/production/recipes/:id', deleteRecipe);
 router.get('/production/packages', getPackages);
 router.post('/production/packages', createPackage);
 router.post('/production/packages/:id/repack', repackBulkPackage);
+router.post('/production/packages/:id/repowder', repowderBulkPackage);
+router.post('/production/packages/:id/move-to-powdering', moveBulkPackToPowdering);
 router.post('/production/packages/:id/dispatch', dispatchPackageToWarehouse);
 router.delete('/production/packages/:id', deletePackage);
 
