@@ -206,7 +206,10 @@ import {
   getCompanyProfile,
   updateCompanyProfile,
   updateSmtpProfile,
-  testSmtpProfile
+  testSmtpProfile,
+  getCustomDispatchChannels,
+  upsertCustomDispatchChannel,
+  deleteCustomDispatchChannel
 } from '../controllers/settingsController';
 import {
   getPayments,
@@ -604,6 +607,9 @@ router.get('/settings/company', getCompanyProfile);
 router.put('/settings/company', updateCompanyProfile);
 router.put('/settings/smtp', updateSmtpProfile);
 router.post('/settings/smtp/test', testSmtpProfile);
+router.get('/settings/dispatch-channels', getCustomDispatchChannels);
+router.post('/settings/dispatch-channels', upsertCustomDispatchChannel);
+router.delete('/settings/dispatch-channels/:id', deleteCustomDispatchChannel);
 
 // System & Database Administration
 router.get('/system/db-status', async (req, res) => {

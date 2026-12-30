@@ -8,6 +8,13 @@ export interface ISmtpSettings {
   fromEmail: string;
 }
 
+export interface ICustomDispatchChannel {
+  id: string;
+  name: string;
+  destinations: string[];
+  createdAt?: string;
+}
+
 export interface IStoreCompanySettings {
   _id: string;
   companyName: string;
@@ -15,6 +22,7 @@ export interface IStoreCompanySettings {
   fssaiLicenseNumber: string;
   gstin?: string;
   smtp?: ISmtpSettings;
+  customDispatchChannels?: ICustomDispatchChannel[];
   updatedAt?: Date | string;
   updatedBy?: string;
 }
@@ -37,6 +45,7 @@ export const getCompanySettings = (): IStoreCompanySettings => {
     fssaiLicenseNumber: saved?.fssaiLicenseNumber || '',
     gstin: saved?.gstin || '',
     smtp: saved?.smtp,
+    customDispatchChannels: Array.isArray(saved?.customDispatchChannels) ? saved.customDispatchChannels : [],
     updatedAt: saved?.updatedAt,
     updatedBy: saved?.updatedBy
   };
@@ -74,6 +83,7 @@ export const getSanitizedCompanySettings = () => {
     factoryAddress: base.factoryAddress,
     fssaiLicenseNumber: base.fssaiLicenseNumber,
     gstin: base.gstin,
+    customDispatchChannels: Array.isArray(base.customDispatchChannels) ? base.customDispatchChannels : [],
     updatedAt: base.updatedAt,
     updatedBy: base.updatedBy,
     smtp: {

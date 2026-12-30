@@ -41,6 +41,7 @@ export const updateCompanyProfile = async (req: Request, res: Response) => {
       fssaiLicenseNumber: rawFssai,
       gstin,
       smtp: prev.smtp,
+      customDispatchChannels: prev.customDispatchChannels || [],
       updatedAt: new Date().toISOString(),
       updatedBy
     };
@@ -191,5 +192,119 @@ export const testSmtpProfile = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     return res.status(400).json({ error: error?.message || 'SMTP connection or send failed.' });
+  }
+};
+
+// GET /api/settings/dispatch-channels
+export const getCustomDispatchChannels = async (_req: Request, res: Response) => {
+  try {
+    const settings = getCompanySettings();
+    return res.json({
+      channels: Array.isArray(settings.customDispatchChannels) ? settings.customDispatchChannels : []
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+// POST /api/settings/dispatch-channels
+export const upsertCustomDispatchChannel = async (req: Request, res: Response) => {
+  try {
+    const channelName = String(req.body.channelName || req.body.name || req.body.id || '').trim();
+    const singleDest = String(req.body.destination || '').trim();
+    const extraDests = Array.isArray(req.body.destinations)
+      ? req.body.destinations.map((d: any) => String(d || '').trim()).filter(Boolean)
+      : [];
+    const incomingDestinations = Array.from(new Set([...(singleDest ? [singleDest] : []), ...extraDests]));
+    const updatedBy = String(req.body.updatedBy || 'Factory Floor').trim();
+
+    if (channelName.length < 2) {
+      return res.status(400).json({ error: 'Please enter a valid Sales Channel / Route name (at least 2 characters).' });
+    }
+    if (incomingDestinations.length === 0) {
+      return res.status(400).json({ error: 'Please enter at least one Destination Facility / Warehouse.' });
+    }
+
+    const prev = getCompanySettings();
+    const existingList = Array.isArray(prev.customDispatchChannels)
+      ? prev.customDispatchChannels.map(c => ({ ...c, destinations: [...(c.destinations || [])] }))
+      : [];
+
+    const matchIdx = existingList.findIndex(
+      c => c.id.toLowerCase() === channelName.toLowerCase() || c.name.toLowerCase() === channelName.toLowerCase()
+    );
+
+    let savedChannel;
+    if (matchIdx >= 0) {
+      const mergedDests = Array.from(new Set([...existingList[matchIdx].destinations, ...incomingDestinations]));
+      existingList[matchIdx] = {
+        ...existingList[matchIdx],
+        destinations: mergedDests
+      };
+      savedChannel = existingList[matchIdx];
+    } else {
+      savedChannel = {
+        id: channelName,
+        name: channelName,
+        destinations: incomingDestinations,
+        createdAt: new Date().toISOString()
+      };
+      existingList.push(savedChannel);
+    }
+
+    const nextSettings = {
+      ...prev,
+      _id: 'company_profile_master',
+      customDispatchChannels: existingList,
+      updatedAt: new Date().toISOString(),
+      updatedBy
+    };
+
+    memoryStore.companySettings = [nextSettings];
+    saveStore('companySettings');
+
+    memoryStore.activityLogs.unshift({
+      _id: `log_${Date.now()}`,
+      module: 'Production',
+      action: 'custom_dispatch_channel_saved',
+      title: `Custom Dispatch Saved: ${savedChannel.name}`,
+      description: `Saved route "${savedChannel.name}" (${incomingDestinations.join(', ')}) for Stage 6 dispatch.`,
+      entityId: savedChannel.id,
+      userName: updatedBy,
+      timestamp: new Date()
+    });
+    saveStore('activityLogs');
+
+    return res.status(201).json({
+      success: true,
+      channel: savedChannel,
+      channels: existingList
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+};
+
+// DELETE /api/settings/dispatch-channels/:id
+export const deleteCustomDispatchChannel = async (req: Request, res: Response) => {
+  try {
+    const targetId = decodeURIComponent(String(req.params.id || '')).trim().toLowerCase();
+    const prev = getCompanySettings();
+    const existingList = Array.isArray(prev.customDispatchChannels) ? prev.customDispatchChannels : [];
+    const nextList = existingList.filter(c => c.id.toLowerCase() !== targetId);
+
+    const nextSettings = {
+      ...prev,
+      _id: 'company_profile_master',
+      customDispatchChannels: nextList,
+      updatedAt: new Date().toISOString(),
+      updatedBy: 'Factory Floor'
+    };
+    memoryStore.companySettings = [nextSettings];
+    saveStore('companySettings');
+
+    return res.json({ success: true, channels: nextList });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
   }
 };
